@@ -206,3 +206,8 @@ Caveats, honestly:
   it is still alive.
 - Source failures do not lose tickets: the item is kept and retried next run, and the workflow
   still commits state for anything that did notify.
+- GitHub's scheduler may simply never fire for a given workflow (observed here: zero
+  `schedule` runs). If runs don't appear on their own, use the external dispatcher in
+  `cloudflare/README-dispatcher.md` — a Cloudflare cron that dispatches this workflow
+  every 10 minutes. The native cron is left in place; double-firing is harmless
+  (concurrency group + seen-state dedupe).

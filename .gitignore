@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 state/run.log
 *.tmp
+
+# Wrangler local cache (contains account metadata from `wrangler login`).
+.wrangler/

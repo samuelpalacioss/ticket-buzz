@@ -59,6 +59,10 @@ class FetchError(Exception):
     """A source could not be read."""
 
 
+class RateLimited(FetchError):
+    """A source asked us to slow down. Transient: the next run retries it."""
+
+
 class NotifyError(Exception):
     """The push could not be published."""
 
@@ -76,6 +80,7 @@ class Item:
 class RunResult:
     notified: list[Item] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     dry_run_skipped: int = 0
     seeded: int = 0
 
@@ -163,10 +168,15 @@ def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
+            if response.status == 429:
+                raise RateLimited(f"HTTP 429 for {url}: rate limited, retrying next run")
             if response.status >= 400:
                 raise FetchError(f"HTTP {response.status} for {url}")
             return response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
+        # Throttling is the site asking for less traffic, not a broken source.
+        if exc.code == 429:
+            raise RateLimited(f"HTTP 429 for {url}: rate limited, retrying next run") from exc
         raise FetchError(f"HTTP {exc.code} for {url}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise FetchError(f"cannot reach {url}: {exc}") from exc
@@ -317,6 +327,10 @@ def run_once(
         timeout = float(source.get("timeout_seconds", cfg.get("timeout_seconds", DEFAULT_TIMEOUT)))
         try:
             text = fetcher(source["url"], timeout)
+        except RateLimited as exc:
+            result.warnings.append(f"{source['name']}: {exc}")
+            print(f"[warn] {exc}", file=sys.stderr)
+            continue
         except FetchError as exc:
             result.failures.append(f"{source['name']}: {exc}")
             print(f"[warn] {exc}", file=sys.stderr)
@@ -468,8 +482,8 @@ def main(argv: list[str] | None = None) -> int:
         result = run_once(cfg, state, dry_run=args.dry_run, seed=args.seed)
         print(
             f"[done] notified={len(result.notified)} "
-            f"failures={len(result.failures)} dry_run_skipped={result.dry_run_skipped} "
-            f"seeded={result.seeded}"
+            f"failures={len(result.failures)} warnings={len(result.warnings)} "
+            f"dry_run_skipped={result.dry_run_skipped} seeded={result.seeded}"
         )
         return 1 if result.failures else 0
 

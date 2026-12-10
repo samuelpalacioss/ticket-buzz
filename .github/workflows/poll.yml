@@ -65,7 +65,7 @@ jobs:
       - name: Report outcome
         if: steps.poll.outputs.exit_code != '0'
         run: |
-          echo "ticket_buzz exited ${{ steps.poll.outputs.exit_code }}" >> "$GITHUB_SUMMARY"
+          echo "ticket_buzz exited ${{ steps.poll.outputs.exit_code }}" >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.poll.outputs.exit_code }}" = "2" ]; then
             echo "Invalid config - check the NTFY_TOPIC secret and config.gh.json."
             exit 1

@@ -206,6 +206,10 @@ Caveats, honestly:
   it is still alive.
 - Source failures do not lose tickets: the item is kept and retried next run, and the workflow
   still commits state for anything that did notify.
+- A site throttling the poller (HTTP 429) is a warning, not a failure: the run stays green,
+  the log shows `[warn] HTTP 429 ...`, and the next run tries that source again. Every other
+  HTTP error still fails the run. If one host keeps answering 429, lower the polling rate for
+  it instead of ignoring the warning.
 - GitHub's scheduler may simply never fire for a given workflow (observed here: zero
   `schedule` runs). If runs don't appear on their own, use the external dispatcher in
   `cloudflare/README-dispatcher.md` — a Cloudflare cron that dispatches this workflow

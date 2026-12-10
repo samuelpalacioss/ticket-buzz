@@ -263,6 +263,44 @@ class SourceIsolation(ServerCase):
         return str(path)
 
 
+class RateLimiting(ServerCase):
+    routes = {
+        "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),
+        "/limited": (429, "slow down"),
+        "/broken": (500, "boom"),
+    }
+
+    def _source(self, name, path):
+        return {
+            "name": name,
+            "url": f"{self.base}{path}",
+            "extract": {"type": "regex", "pattern": r"TICKETS[^<\n]*"},
+        }
+
+    def _write(self, cfg):
+        path = Path(self.tmp.name) / "config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return str(path)
+
+    def test_rate_limited_source_warns_and_the_run_still_succeeds(self):
+        cfg = self.config(sources=[self._source("limited", "/limited")])
+        code = tb.main(["run", "--once", "--config", self._write(cfg)])
+        self.assertEqual(code, 0, "a 429 must not fail the run")
+
+    def test_rate_limited_source_is_a_warning_not_a_failure(self):
+        result = tb.run_once(
+            self.config(sources=[self._source("limited", "/limited")]),
+            tb.State(self.state_path),
+        )
+        self.assertEqual(result.failures, [], "a 429 is not a source failure")
+        self.assertEqual(len(result.warnings), 1, "a 429 must still be reported")
+
+    def test_other_http_errors_still_fail_the_run(self):
+        cfg = self.config(sources=[self._source("broken", "/broken")])
+        code = tb.main(["run", "--once", "--config", self._write(cfg)])
+        self.assertEqual(code, 1, "a 500 is still a real failure")
+
+
 class Diagnostics(ServerCase):
     routes = {
         "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),

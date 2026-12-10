@@ -14,7 +14,7 @@
       "timeout_seconds": 15,
       "extract": {
         "type": "regex",
-        "pattern": "(caracas|entradas|boletos|tickets|reveal)[^<\\n]{0,240}",
+        "pattern": "(caracas|entradas|boletos|reveal_at|boletosenlinea)[^<\\n]{0,240}",
         "ignore_case": true
       }
     },
@@ -24,7 +24,7 @@
       "timeout_seconds": 15,
       "extract": {
         "type": "regex",
-        "pattern": "(caracas|entradas|boletos|tickets)[^<\\n]{0,240}",
+        "pattern": "(caracas|entradas|boletos)[^<\\n]{0,240}",
         "ignore_case": true
       }
     },
@@ -44,7 +44,7 @@
       "timeout_seconds": 15,
       "extract": {
         "type": "regex",
-        "pattern": "(caracas|entradas|boletos|tickets|reveal)[^<\\n]{0,240}",
+        "pattern": "(caracas|entradas|boletos|reveal_at)[^<\\n]{0,240}",
         "ignore_case": true
       }
     },

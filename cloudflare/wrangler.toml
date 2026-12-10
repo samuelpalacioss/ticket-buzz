@@ -2,5 +2,13 @@ name = "ticket-buzz-dispatcher"
 main = "worker.js"
 compatibility_date = "2024-11-01"
 
+# No public trigger surface: the fetch handler returns 404 by design.
+preview_urls = false
+
+# Keep Worker logs so a failing dispatch (401/403, bad token) is visible
+# in the dashboard instead of silently doing nothing.
+[observability]
+enabled = true
+
 [triggers]
 crons = ["2,12,22,32,42,52 * * * *"]

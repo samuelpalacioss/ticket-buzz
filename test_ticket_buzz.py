@@ -1,0 +1,375 @@
+"""Tests for ticket_buzz.
+
+Each test asserts an observable effect through the public interface:
+HTTP requests actually emitted, exit codes, and state-file bytes.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import ticket_buzz as tb  # noqa: E402
+
+
+class _Handler(BaseHTTPRequestHandler):
+    routes = {}
+    captured = []
+
+    def do_GET(self):
+        self._capture(b"")
+        self._respond()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self._capture(self.rfile.read(length))
+        self._respond()
+
+    def _capture(self, body):
+        type(self).captured.append(
+            {
+                "method": self.command,
+                "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+                "body": body,
+            }
+        )
+
+    def _respond(self):
+        path = urlparse(self.path).path
+        route = type(self).routes.get(path)
+        if route is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        status, body = route
+        if callable(body):
+            body = body(type(self).captured)
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class ServerCase(unittest.TestCase):
+    """Boots a throwaway HTTP server used as both ticket source and ntfy endpoint."""
+
+    routes = {}
+
+    def setUp(self):
+        _Handler.routes = dict(self.routes)
+        _Handler.captured = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.server_close)
+        self.state_path = Path(self.tmp.name) / "seen.json"
+
+    # -- helpers ---------------------------------------------------------
+    def posts(self):
+        return [c for c in _Handler.captured if c["method"] == "POST"]
+
+    def config(self, sources=None, priority="urgent", **ntfy):
+        payload = {
+            "ntfy": {
+                "server": self.base,
+                "topic": "tix-test",
+                "priority": priority,
+                "tags": ["ticket"],
+                "timeout_seconds": 5,
+            },
+            "state_file": str(self.state_path),
+            "sources": sources
+            if sources is not None
+            else [
+                {
+                    "name": "band-site",
+                    "url": f"{self.base}/page",
+                    "extract": {"type": "regex", "pattern": r"TICKETS[^<\n]*"},
+                }
+            ],
+        }
+        payload["ntfy"].update(ntfy)
+        return payload
+
+    def state(self):
+        if not self.state_path.exists():
+            return {}
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+
+class ExtractionAndDedupe(ServerCase):
+    routes = {
+        "/page": (200, "hello\nTICKETS ON SALE https://ex.com/t/1\nbye"),
+        "/tix-test": (200, "ok"),
+    }
+
+    def test_new_item_publishes_once_and_marks_state(self):
+        cfg = self.config()
+
+        result = tb.run_once(cfg, tb.State(self.state_path))
+
+        posts = self.posts()
+        self.assertEqual(len(posts), 1, "exactly one notification must be published")
+        self.assertEqual(posts[0]["path"], "/tix-test")
+        self.assertIn("https://ex.com/t/1", posts[0]["body"].decode())
+        self.assertEqual(len(result.notified), 1)
+        self.assertEqual(len(self.state()), 1, "the published item must be remembered")
+
+    def test_second_run_publishes_nothing(self):
+        cfg = self.config()
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        result = tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(len(self.posts()), 1, "a duplicate must not be published again")
+        self.assertEqual(result.notified, [])
+
+    def test_dry_run_publishes_nothing_and_keeps_state_empty(self):
+        cfg = self.config()
+
+        result = tb.run_once(cfg, tb.State(self.state_path), dry_run=True)
+
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state(), {}, "dry run must not consume the item")
+        self.assertEqual(len(result.notified), 0)
+
+
+class CrossSourceDedupe(ServerCase):
+    routes = {
+        "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),
+        "/tix-test": (200, "ok"),
+    }
+
+    def test_same_snippet_from_two_sources_publishes_once(self):
+        # rawayana.com/tour currently serves the identical body as the homepage;
+        # the same new snippet seen via two sources is one news item, one buzz.
+        cfg = self.config(
+            sources=[
+                {"name": "rawayana.com", "url": f"{self.base}/page",
+                 "extract": {"type": "regex", "pattern": r"TICKETS[^<\n]*"}},
+                {"name": "rawayana tour", "url": f"{self.base}/page",
+                 "extract": {"type": "regex", "pattern": r"TICKETS[^<\n]*"}},
+            ]
+        )
+        tb.run_once(cfg, tb.State(self.state_path))
+        self.assertEqual(len(self.posts()), 1, "identical snippet from two sources must publish once")
+        self.assertEqual(len(self.state()), 1)
+
+
+class PublishContract(ServerCase):
+    routes = {
+        "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),
+        "/tix-test": (200, "ok"),
+    }
+
+    def test_request_carries_title_priority_tags_and_click(self):
+        cfg = self.config()
+        cfg["ntfy"]["priority"] = "urgent"
+
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        headers = self.posts()[0]["headers"]
+        self.assertEqual(headers.get("priority"), "urgent")
+        self.assertEqual(headers.get("tags"), "ticket")
+        self.assertEqual(headers.get("click"), "https://ex.com/t/1")
+        self.assertIn("band-site", headers.get("title", "") or headers.get("x-title", ""))
+
+    def test_low_priority_is_rejected_because_the_air_stays_silent(self):
+        for weak in ("min", "low"):
+            with self.subTest(priority=weak):
+                with self.assertRaises(tb.ConfigError):
+                    tb.validate_config(self.config(priority=weak))
+
+
+class FailureHandling(ServerCase):
+    routes = {
+        "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),
+        "/tix-test": (500, "boom"),
+    }
+
+    def test_publish_failure_keeps_item_for_the_next_run(self):
+        cfg = self.config()
+
+        result = tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(self.state(), {}, "a failed publish must not mark the item as seen")
+
+        _Handler.routes["/tix-test"] = (200, "ok")
+        _Handler.captured = []
+        tb.run_once(cfg, tb.State(self.state_path))
+        self.assertEqual(len(self.posts()), 1, "the retry must publish the kept item")
+
+
+class SourceIsolation(ServerCase):
+    routes = {
+        "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),
+        "/tix-test": (200, "ok"),
+    }
+
+    def test_dead_source_does_not_block_a_working_one(self):
+        cfg = self.config(
+            sources=[
+                {
+                    "name": "dead",
+                    "url": "http://127.0.0.1:1/nope",
+                    "timeout_seconds": 2,
+                    "extract": {"type": "regex", "pattern": r"TICKETS[^<\n]*"},
+                },
+                {
+                    "name": "band-site",
+                    "url": f"{self.base}/page",
+                    "extract": {"type": "regex", "pattern": r"TICKETS[^<\n]*"},
+                },
+            ]
+        )
+
+        result = tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(len(result.notified), 1, "the healthy source must still notify")
+        self.assertEqual(len(result.failures), 1)
+        code = tb.main(["run", "--once", "--config", self._write(cfg)])
+        self.assertEqual(code, 1, "a partial failure must exit non-zero")
+
+    def test_config_error_exits_two_without_any_request(self):
+        cfg = self.config(priority="low")
+        code = tb.main(["run", "--once", "--config", self._write(cfg)])
+        self.assertEqual(code, 2)
+        self.assertEqual(_Handler.captured, [], "config must be rejected before any HTTP call")
+
+    def _write(self, cfg):
+        path = Path(self.tmp.name) / "config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return str(path)
+
+
+class Diagnostics(ServerCase):
+    routes = {
+        "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),
+        "/tix-test": (200, "ok"),
+        "/tix-test/json": (
+            200,
+            lambda captured: json.dumps(
+                {
+                    "id": "abc",
+                    "event": "message",
+                    "topic": "tix-test",
+                    "message": [c for c in captured if c["method"] == "POST"][-1][
+                        "body"
+                    ].decode(),
+                }
+            )
+            + "\n",
+        ),
+    }
+
+    def test_diag_reports_published_when_token_is_read_back(self):
+        cfg = self.config()
+        code = tb.main(["diag", "--config", self._write(cfg)])
+
+        self.assertEqual(code, 0, "diag must succeed once the token is readable")
+        self.assertTrue(self.posts(), "diag must publish a probe message")
+        token = self.posts()[-1]["body"].decode()
+        self.assertTrue(token.strip(), "the probe must carry a token")
+
+    def test_diag_reports_missing_when_read_back_lacks_the_token(self):
+        cfg = self.config()
+        _Handler.routes["/tix-test/json"] = (200, '{"event":"open"}\n')
+        code = tb.main(["diag", "--config", self._write(cfg)])
+
+        self.assertEqual(code, 1, "an unreadable probe must fail the diagnostic")
+
+    def _write(self, cfg):
+        path = Path(self.tmp.name) / "config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return str(path)
+
+
+class EnvOverride(unittest.TestCase):
+    """GitHub Actions injects the topic as a secret; it must never be committed."""
+
+    def _write(self, tmp, cfg):
+        path = Path(tmp) / "config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return str(path)
+
+    def _cfg(self, topic):
+        return {
+            "ntfy": {"server": "https://ntfy.sh", "topic": topic, "priority": "urgent"},
+            "sources": [{"name": "x", "url": "https://example.com", "extract": {"type": "hash"}}],
+        }
+
+    def test_env_topic_overrides_empty_config_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, self._cfg(""))
+            with patch.dict(os.environ, {"TICKET_BUZZ_NTFY_TOPIC": "secret-topic"}):
+                loaded = tb.load_config(path)
+        self.assertEqual(loaded["ntfy"]["topic"], "secret-topic")
+
+    def test_config_topic_kept_when_env_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, self._cfg("file-topic"))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("TICKET_BUZZ_")}
+            with patch.dict(os.environ, env, clear=True):
+                loaded = tb.load_config(path)
+        self.assertEqual(loaded["ntfy"]["topic"], "file-topic",
+                         "existing local config behaviour must be unchanged")
+
+    def test_missing_topic_everywhere_is_a_config_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, self._cfg(""))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("TICKET_BUZZ_")}
+            with patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(tb.ConfigError):
+                    tb.load_config(path)
+
+
+class SeedMode(ServerCase):
+    routes = {
+        "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),
+        "/tix-test": (200, "ok"),
+    }
+
+    def test_seed_marks_existing_items_without_publishing(self):
+        cfg = self.config()
+
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+
+        self.assertEqual(self.posts(), [], "seeding must never publish")
+        self.assertEqual(len(self.state()), 1, "seeding must remember current items")
+
+        result = tb.run_once(cfg, tb.State(self.state_path))
+        self.assertEqual(self.posts(), [], "seeded items must not alert on the next real run")
+        self.assertEqual(result.notified, [])
+
+    def test_seed_via_cli_exits_zero(self):
+        cfg = self.config()
+        path = Path(self.tmp.name) / "config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        code = tb.main(["run", "--once", "--seed", "--config", str(path)])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.posts(), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

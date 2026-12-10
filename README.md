@@ -1,0 +1,208 @@
+# ticket-buzz
+
+Poll ticket sources, push to your phone, let Air Relay buzz your Fitbit Air.
+
+```
+band's site / social  ->  ntfy push  ->  Android notification  ->  Air Relay  ->  wrist
+     (this script)                        (ntfy app)              (BLE haptics)
+```
+
+## Why it works this way
+
+The Fitbit Air has **no vibration API** and **mirrors no phone notifications**. Its motor
+fires for alarms and health alerts only. Every working "notifications on the Air" app does
+the same trick: it speaks the band's own BLE protocol (`Gattlink -> DTLS 1.2 -> CoAP /settings`)
+and flips the **haptic strength** setting, which makes the motor pulse. There is no other path.
+
+So the real question was never the wrist — it was the missing first hop. A cloud agent that
+polls a ticket page every 15 minutes is late before the buzz matters; a local poller at
+60-120 s is an order of magnitude better. That is what this script is.
+
+## Quick start
+
+```bash
+# 1. Copy the example and set your own topic. The topic name is effectively a password.
+cp config.example.json config.json     # then edit topic + source URLs
+
+# 2. Prove the publish + read-back hops before touching the phone.
+python ticket_buzz.py diag --config config.json
+
+# 3. Send one real push and check the wrist.
+python ticket_buzz.py test-notify --config config.json
+
+# 4. Dry run: shows what it would push, changes no state.
+python ticket_buzz.py run --once --dry-run --config config.json
+
+# 5. Run it.
+python ticket_buzz.py run --config config.json          # loop on each source's interval
+python ticket_buzz.py run --once --config config.json   # one pass (Task Scheduler)
+```
+
+Tests: `python -m unittest test_ticket_buzz -v` (16 tests, no network access needed).
+
+## Config
+
+| Key | Meaning |
+| --- | --- |
+| `ntfy.server` | `https://ntfy.sh` or your self-hosted server. Use `https` — `http://` is only for local testing, since any credentials below would then travel in clear text |
+| `ntfy.topic` | Topic name. **Anyone who knows it can read and publish** on the public server — make it long and random |
+| `ntfy.priority` | `high` or `urgent`. `min`/`low` are **rejected at config time** (see below) |
+| `ntfy.tags` | ntfy tags/emoji, e.g. `["ticket"]` |
+| `ntfy.token` / `username`+`password` | Optional, only for an auth-enabled self-hosted server |
+| `state_file` | Where seen-item keys are remembered (`state/seen.json`) |
+| `sources[].name` | Shown in the notification title |
+| `sources[].url` | Page to fetch |
+| `sources[].interval_seconds` | Loop mode: how often to re-check this source |
+| `sources[].extract.type` | `regex` (one item per match) or `hash` (notify on any page change) |
+| `sources[].extract.pattern` | Regex. Put your signal words here: `tickets\|on sale\|presale` |
+
+**Prefer `regex` over `hash`.** `hash` fires on *any* byte change — timestamps, ad rotation,
+A/B markup — so it is noisy on real sites. Use it only for a page with no stable anchor.
+
+## The silent-notification trap (the reason for the priority guard)
+
+Air Relay's rule, straight from its own listing: *notifications your phone keeps silent stay
+silent on your Air.* ntfy maps `min` and `low` priority to silent notifications, which means
+a low-priority push is delivered, seen by the phone, and **never reaches your wrist**.
+
+This script refuses to start with `min`/`low` rather than let you debug an invisible wrist.
+
+## The manual part (cannot be automated for you)
+
+Four taps, once, on the phone:
+
+1. **Pair the Air in Google Health first.** Air Relay borrows the pairing; it cannot create one.
+2. Install **Air Relay** ("Fitbit Air Notifier") from Google Play. Installing from the Play
+   Store rather than an APK also avoids Android's *restricted setting* block, which otherwise
+   blocks notification access for sideloaded apps.
+3. Grant **notification access** and **Nearby devices**.
+4. In Air Relay: enable the **ntfy** app, give it a distinctive pattern (e.g. two pulses,
+   `high` strength), and add a keyword rule for `ticket`. Air Relay supports up to 20 rules x
+   20 keywords, whole-word and case-insensitive, so one rule per source name works well.
+   Optionally allow background use without restrictions if its Home screen suggests it —
+   otherwise Android may pause it once the screen has been off a while.
+
+**In the ntfy Android app, turn on "instant delivery"** (its foreground service). Without it
+messages arrive via FCM and can be delayed by minutes to hours — fatal for a ticket drop.
+
+**Do Not Disturb:** ntfy's channel can be set to override DND, but only if you enable that
+per channel. Otherwise DND can swallow the alert before Air Relay ever sees it.
+
+## Honest latency budget
+
+| Hop | Cost |
+| --- | --- |
+| Your poll interval | 60-120 s (vs ~15 min for a cloud agent's web-page watcher) |
+| ntfy publish -> phone | ~1 s with instant delivery, unbounded with FCM |
+| Phone notification -> Air Relay -> wrist | a few seconds (BLE handshake) |
+
+Total: your interval dominates. **This is not a sniping tool** — the phone notification is what
+you act on; the wrist is the pocket/silent-mode backup. Air Relay also does not replay missed
+alerts: if the phone is asleep and the band is busy, that buzz is gone.
+
+## Limits to design around
+
+- ntfy.sh: **250 messages/day**, 4 KB per message, roughly 60 burst requests. A 120 s poll that
+  matches nothing sends nothing, so this is only reached by a noisy `regex` or `hash` source.
+- This protocol is reverse-engineered and version-sensitive: a firmware or app update can break
+  the buzz with no warning. Keep the phone notification as the primary channel.
+
+## Exit codes
+
+`0` ok, `1` a source or publish failed (item kept for retry), `2` invalid config.
+
+A publish failure deliberately does **not** mark the item as seen, so the next run retries it
+instead of silently losing the ticket.
+
+## Your sources: who watches what
+
+Two watchers, one wrist. Splitting it this way avoids double alerts and plays to each side's
+strength:
+
+| Source | Watcher | Path to your wrist |
+| --- | --- | --- |
+| `rawayana.com` (incl. reveal timers in the page code), `rawayana.com/tour`, the Seated tour API, `dondeeselafter.com`, `58-nation.com`, `ticketmundo.com.ve` | This poller, every 5 min in GitHub Actions | ntfy push -> Air Relay "ntfy app" rule |
+| X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok only | Grok message -> Grok app push -> Air Relay "Grok app" keyword rule |
+
+X and Instagram are deliberately **not** in `config.gh.json`: a cloud runner polling them hits
+login walls and bot blocks, so that path would fail silently. Grok already watches them logged-in.
+
+### Tell the Grok routine two things
+
+Paste this into the routine that checks at :01 and :31:
+
+> Watch only X (@Rawayana) and Instagram (@rawayana, @58nation). The websites are covered by
+> another watcher every 5 minutes, so ignore them to avoid duplicate alerts. If you find a
+> ticket/buy link for Caracas, start your message to me with the word TICKETS and include the
+> link. Do not check prices unless I ask.
+
+Then in Air Relay, add a keyword rule on the **Grok app**: keyword `TICKETS`, strongest pattern.
+Every other Grok message stays silent on the wrist; only ticket finds buzz. The websites path
+uses the **ntfy app** rule instead, since those alerts arrive as ntfy notifications.
+
+### Seeding (first run only)
+
+The Seated API already lists Panama and San Jose, and the sites already contain ticket words.
+Seeding marks all of that as seen without alerting, so only *new* Caracas content buzzes.
+Locally: `python ticket_buzz.py run --once --seed --config config.gh.json` (set
+`TICKET_BUZZ_NTFY_TOPIC` in your shell first, any value - seeding publishes nothing).
+In GitHub Actions: tick `seed` on the first manual run.
+
+### Latency, honestly
+
+Websites: ~5 min (Actions cron) + seconds to your wrist. Social: your Grok cadence at :01/:31
+means up to ~30 min worst case. If the drop is announced on Instagram first, Grok is the
+bottleneck, not the band - tightening that schedule (if your Grok plan allows) is worth more
+than anything else here. The buzz only tells you to open the link; checking Caracas zones and
+prices and buying stays manual, on purpose.
+
+## Scheduling on Windows
+
+Task Scheduler -> Create Task -> Trigger: repeat every 1 minute -> Action: start `run-once.bat`
+with *Start in* set to this folder. The script's own `run` loop is simpler if the machine is
+always on: `python ticket_buzz.py run --config config.json`.
+
+This keeps the PC in the loop: if it is off or asleep, nothing polls.
+
+## Running in the cloud instead (GitHub Actions)
+
+So the PC does not need to stay on, this folder is also a ready-made GitHub repository:
+
+- `.github/workflows/ticket-buzz.yml` - runs every 5 minutes (`*/5 * * * *`, GitHub's minimum)
+  plus manual runs from the Actions tab.
+- `config.gh.json` - committed config with an **empty** topic on purpose.
+- `state/seen.json` - seen-item state. The workflow commits it back after a run that notified,
+  so the same ticket is never alerted twice.
+
+Setup, once:
+
+1. Edit `config.gh.json`: replace the `example.com` source with the band's real tour page / social
+   URLs and tune the regex to your signal words.
+2. Push **this folder's contents** as the repository root (so `.github/workflows/` sits at the top
+   level) to the `main` branch. Do not force-add `config.json` - it is gitignored and holds a real
+   local topic.
+3. In the repo: **Settings -> Secrets and variables -> Actions -> New repository secret**,
+   name `NTFY_TOPIC`, value = the topic you subscribed to in the ntfy app on your phone.
+   The workflow passes it in as `TICKET_BUZZ_NTFY_TOPIC`, which overrides the empty file value.
+   That is the whole point: the secret never exists in git.
+4. **Actions tab -> ticket-buzz -> Run workflow, with `seed` ticked, once.** Seeding records
+   everything already published (e.g. the Panama and San Jose dates already in the Seated API)
+   as seen, so your first real run does not buzz you for old news. A missing/wrong secret fails
+   loudly (exit 2) instead of silently not buzzing. Then run it once more without `seed` and
+   with `test-notify` locally to prove the wrist path.
+
+Then your PC can be off. What must stay alive is the phone (ntfy instant delivery on, Air Relay
+running) within Bluetooth range of the Air.
+
+Caveats, honestly:
+
+- 5 minutes is GitHub's floor, and scheduled runs can slip by several minutes under load.
+  Your alert latency is now ~5 min + a few seconds, instead of 60-120 s locally. Still far
+  better than a cloud agent polling a web page every ~15 minutes.
+- The bot commits to `main`, so that branch must accept pushes from the workflow token
+  (leave it unprotected).
+- If alerts ever stop for weeks, check the Actions tab: GitHub can pause scheduled workflows
+  in long-inactive public repos. A manual **Run workflow** click tells you immediately whether
+  it is still alive.
+- Source failures do not lose tickets: the item is kept and retried next run, and the workflow
+  still commits state for anything that did notify.

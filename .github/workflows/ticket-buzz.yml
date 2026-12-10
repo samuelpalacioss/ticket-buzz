@@ -1,0 +1,73 @@
+name: ticket-buzz
+
+# Runs the poller in the cloud so your PC does not need to stay on.
+# GitHub cron minimum interval is 5 minutes and runs can be delayed under load.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Baseline only: record current items as seen, send no alerts"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ticket-buzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    env:
+      # The topic name is effectively a password, so it comes from a GitHub
+      # Secret and is never committed to this repository.
+      TICKET_BUZZ_NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Poll ticket sources
+        id: poll
+        run: |
+          set +e
+          if [ "${{ inputs.seed }}" = "true" ]; then
+            python ticket_buzz.py run --once --seed --config config.gh.json
+          else
+            python ticket_buzz.py run --once --config config.gh.json
+          fi
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Commit seen state
+        if: always()
+        run: |
+          if [ ! -f state/seen.json ]; then
+            echo "No state file yet, nothing to commit."
+            exit 0
+          fi
+          git config user.name "ticket-buzz bot"
+          git config user.email "ticket-buzz@users.noreply.github.com"
+          git add state/seen.json
+          if git diff --cached --quiet; then
+            echo "Nothing new notified."
+            exit 0
+          fi
+          git commit -m "ticket-buzz: record notified items [skip ci]"
+          git push
+
+      - name: Report outcome
+        if: steps.poll.outputs.exit_code != '0'
+        run: |
+          echo "ticket_buzz exited ${{ steps.poll.outputs.exit_code }}" >> "$GITHUB_SUMMARY"
+          if [ "${{ steps.poll.outputs.exit_code }}" = "2" ]; then
+            echo "Invalid config - check the NTFY_TOPIC secret and config.gh.json."
+            exit 1
+          fi
+          echo "A source or publish failed; those items were kept for the next run."

@@ -1,0 +1,31 @@
+{
+  "ntfy": {
+    "server": "https://ntfy.sh",
+    "topic": "REPLACE-WITH-A-LONG-UNGUESSABLE-TOPIC-NAME",
+    "priority": "urgent",
+    "tags": ["ticket"],
+    "timeout_seconds": 15
+  },
+  "state_file": "state/seen.json",
+  "sources": [
+    {
+      "name": "band-site",
+      "url": "https://www.rawayana.com/tour",
+      "interval_seconds": 120,
+      "timeout_seconds": 15,
+      "extract": {
+        "type": "regex",
+        "pattern": "(tickets|on sale|tour date|presale)[^<\\n]{0,200}",
+        "ignore_case": true
+      }
+    },
+    {
+      "name": "band-page-changed",
+      "url": "https://example.com/news",
+      "interval_seconds": 300,
+      "extract": {
+        "type": "hash"
+      }
+    }
+  ]
+}

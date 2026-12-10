@@ -1,0 +1,6 @@
+# Local config holds a real ntfy topic (a password in effect). Never commit it.
+config.json
+__pycache__/
+*.pyc
+state/run.log
+*.tmp

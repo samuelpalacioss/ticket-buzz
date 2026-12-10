@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""ticket-buzz — poll ticket sources, push to a phone, let Air Relay buzz the Fitbit Air.
+
+Chain:  sources (web pages / band social)  ->  ntfy push  ->  Air Relay  ->  wrist
+
+Why this exists: the Fitbit Air has no vibration API and mirrors no notifications.
+Air Relay reverses the band's BLE haptic-strength setting so a phone notification
+can buzz it, and ntfy is the cheapest way to get a cloud agent's find onto the
+phone. This script is the missing first hop.
+
+Hard rule: notifications the phone keeps SILENT stay silent on the Air, and ntfy
+treats min/low priority as silent. So low priority is rejected at config time
+instead of failing quietly at the wrist.
+
+Usage:
+    python ticket_buzz.py run --once            # single pass (cron / Task Scheduler)
+    python ticket_buzz.py run                   # keep polling on each source's interval
+    python ticket_buzz.py test-notify           # send one real test push
+    python ticket_buzz.py diag                  # verify publish -> readable on server
+
+Exit codes: 0 ok, 1 a source or publish failed, 2 invalid config.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_TIMEOUT = 15
+DEFAULT_INTERVAL = 120
+MAX_STATE_ENTRIES = 5000
+USER_AGENT = "ticket-buzz/1.0 (+personal ticket watcher)"
+
+# ntfy priority names mapped to their numeric level.
+# 1 min and 2 low are silent on Android -> Air Relay never buzzes, so they are refused.
+PRIORITIES = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5, "max": 5}
+SILENT_PRIORITIES = {"min", "low"}
+
+URL_RE = re.compile(r"https?://[^\s<>\"')]+")
+
+
+class ConfigError(Exception):
+    """Configuration is unusable; retrying would not help."""
+
+
+class FetchError(Exception):
+    """A source could not be read."""
+
+
+class NotifyError(Exception):
+    """The push could not be published."""
+
+
+@dataclass(frozen=True)
+class Item:
+    key: str
+    source: str
+    title: str
+    body: str
+    url: str
+
+
+@dataclass
+class RunResult:
+    notified: list[Item] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+    dry_run_skipped: int = 0
+    seeded: int = 0
+
+
+# --------------------------------------------------------------------------- config
+def _apply_env_overrides(cfg: dict[str, Any]) -> None:
+    """Secrets come from the environment (GitHub Actions), never from a committed file.
+
+    TICKET_BUZZ_NTFY_TOPIC and TICKET_BUZZ_NTFY_SERVER, when set and non-empty,
+    override the file values. Local runs without them behave exactly as before.
+    """
+    ntfy = cfg.get("ntfy") if isinstance(cfg, dict) else None
+    if not isinstance(ntfy, dict):
+        return
+    topic = os.environ.get("TICKET_BUZZ_NTFY_TOPIC", "").strip()
+    if topic:
+        ntfy["topic"] = topic
+    server = os.environ.get("TICKET_BUZZ_NTFY_SERVER", "").strip()
+    if server:
+        ntfy["server"] = server
+
+
+def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read config {path}: {exc}") from exc
+    try:
+        cfg = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"config is not valid JSON: {exc}") from exc
+    _apply_env_overrides(cfg)
+    validate_config(cfg)
+    return cfg
+
+
+def validate_config(cfg: dict[str, Any]) -> None:
+    if not isinstance(cfg, dict):
+        raise ConfigError("config must be a JSON object")
+
+    ntfy = cfg.get("ntfy")
+    if not isinstance(ntfy, dict):
+        raise ConfigError("config needs an 'ntfy' object")
+    for key in ("server", "topic"):
+        if not str(ntfy.get(key) or "").strip():
+            raise ConfigError(f"ntfy.{key} is required")
+    if not str(ntfy["server"]).startswith(("http://", "https://")):
+        raise ConfigError("ntfy.server must start with http:// or https://")
+
+    priority = str(ntfy.get("priority", "urgent")).strip().lower()
+    if priority not in PRIORITIES:
+        raise ConfigError(
+            f"ntfy.priority {priority!r} is not one of {sorted(PRIORITIES)}"
+        )
+    if priority in SILENT_PRIORITIES:
+        raise ConfigError(
+            f"ntfy.priority {priority!r} makes the phone notification silent, and a "
+            "silent notification never buzzes the Air - use 'high' or 'urgent'"
+        )
+
+    sources = cfg.get("sources")
+    if not isinstance(sources, list) or not sources:
+        raise ConfigError("config needs a non-empty 'sources' array")
+    for index, source in enumerate(sources):
+        where = f"sources[{index}]"
+        if not isinstance(source, dict):
+            raise ConfigError(f"{where} must be an object")
+        if not str(source.get("name") or "").strip():
+            raise ConfigError(f"{where}.name is required")
+        url = str(source.get("url") or "")
+        if not url.startswith(("http://", "https://")):
+            raise ConfigError(f"{where}.url must start with http:// or https://")
+        extract = source.get("extract")
+        if not isinstance(extract, dict):
+            raise ConfigError(f"{where}.extract is required")
+        kind = extract.get("type")
+        if kind not in {"regex", "hash"}:
+            raise ConfigError(f"{where}.extract.type must be 'regex' or 'hash'")
+        if kind == "regex" and not str(extract.get("pattern") or "").strip():
+            raise ConfigError(f"{where}.extract.pattern is required for regex")
+
+
+# ---------------------------------------------------------------------------- fetch
+def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if response.status >= 400:
+                raise FetchError(f"HTTP {response.status} for {url}")
+            return response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise FetchError(f"HTTP {exc.code} for {url}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise FetchError(f"cannot reach {url}: {exc}") from exc
+
+
+# ------------------------------------------------------------------------- extract
+def first_url(text: str) -> str:
+    match = URL_RE.search(text)
+    return match.group(0) if match else ""
+
+
+def extract_items(text: str, source: dict[str, Any]) -> list[Item]:
+    spec = source["extract"]
+    name = source["name"]
+
+    if spec["type"] == "hash":
+        digest = hashlib.sha1(text.encode("utf-8")).hexdigest()
+        return [
+            Item(
+                key=digest,
+                source=name,
+                title=f"{name}: page changed",
+                body=f"{name} changed. {source['url']}",
+                url=source["url"],
+            )
+        ]
+
+    flags = re.IGNORECASE if spec.get("ignore_case", True) else 0
+    pattern = re.compile(spec["pattern"], flags)
+    group = int(spec.get("group", 0))
+    items: list[Item] = []
+    for match in pattern.finditer(text):
+        snippet = " ".join((match.group(group) or "").split())
+        if not snippet:
+            continue
+        # Key on the snippet alone, not the source name: rawayana.com/tour
+        # currently serves the identical body as the homepage, and the same
+        # news seen via two sources must alert once, not twice.
+        key = hashlib.sha1(snippet.encode("utf-8")).hexdigest()
+        url = first_url(snippet) or source["url"]
+        items.append(
+            Item(
+                key=key,
+                source=name,
+                title=f"{name}: ticket alert",
+                body=f"{snippet}\n{url}",
+                url=url,
+            )
+        )
+    return items
+
+
+# --------------------------------------------------------------------------- state
+class State:
+    """Remembered item keys, written atomically so a crash cannot lose or duplicate."""
+
+    def __init__(self, path: str | os.PathLike[str]):
+        self.path = Path(path)
+        self._seen: dict[str, str] = {}
+        self.load()
+
+    def load(self) -> None:
+        if not self.path.exists():
+            self._seen = {}
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            self._seen = {}
+            return
+        self._seen = {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+    def seen(self, key: str) -> bool:
+        return key in self._seen
+
+    def mark(self, key: str) -> None:
+        self._seen[key] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if len(self._seen) > MAX_STATE_ENTRIES:
+            ordered = sorted(self._seen.items(), key=lambda kv: kv[1])
+            self._seen = dict(ordered[-MAX_STATE_ENTRIES:])
+        self.save()
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self._seen, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+
+# ------------------------------------------------------------------------- publish
+def _auth_header(ntfy: dict[str, Any]) -> dict[str, str]:
+    token = str(ntfy.get("token") or "").strip()
+    if token:
+        return {"Authorization": f"Bearer {token}"}
+    user = str(ntfy.get("username") or "").strip()
+    password = str(ntfy.get("password") or "")
+    if user:
+        raw = base64.b64encode(f"{user}:{password}".encode()).decode()
+        return {"Authorization": f"Basic {raw}"}
+    return {}
+
+
+def publish(ntfy: dict[str, Any], item: Item, timeout: float | None = None) -> None:
+    url = f"{str(ntfy['server']).rstrip('/')}/{ntfy['topic']}"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Title": item.title,
+        "Priority": str(ntfy.get("priority", "urgent")),
+    }
+    tags = ntfy.get("tags")
+    if tags:
+        headers["Tags"] = ",".join(tags) if isinstance(tags, list) else str(tags)
+    if item.url:
+        headers["Click"] = item.url
+    headers.update(_auth_header(ntfy))
+
+    request = urllib.request.Request(
+        url, data=item.body.encode("utf-8"), headers=headers, method="POST"
+    )
+    wait = timeout or float(ntfy.get("timeout_seconds", DEFAULT_TIMEOUT))
+    try:
+        with urllib.request.urlopen(request, timeout=wait) as response:
+            if response.status >= 300:
+                raise NotifyError(f"push rejected with HTTP {response.status}")
+    except urllib.error.HTTPError as exc:
+        raise NotifyError(f"push rejected with HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise NotifyError(f"cannot reach {url}: {exc}") from exc
+
+
+# ------------------------------------------------------------------------- run
+def run_once(
+    cfg: dict[str, Any],
+    state: State,
+    *,
+    fetcher=fetch,
+    publisher=publish,
+    dry_run: bool = False,
+    seed: bool = False,
+) -> RunResult:
+    result = RunResult()
+    ntfy = cfg["ntfy"]
+
+    for source in cfg["sources"]:
+        timeout = float(source.get("timeout_seconds", cfg.get("timeout_seconds", DEFAULT_TIMEOUT)))
+        try:
+            text = fetcher(source["url"], timeout)
+        except FetchError as exc:
+            result.failures.append(f"{source['name']}: {exc}")
+            print(f"[warn] {exc}", file=sys.stderr)
+            continue
+
+        for item in extract_items(text, source):
+            if state.seen(item.key):
+                continue
+            if seed:
+                state.mark(item.key)
+                result.seeded += 1
+                continue
+            if dry_run:
+                result.dry_run_skipped += 1
+                print(f"[dry-run] would notify: {item.body.splitlines()[0][:100]}")
+                continue
+            try:
+                publisher(ntfy, item)
+            except NotifyError as exc:
+                result.failures.append(f"{item.source}: {exc}")
+                print(f"[warn] {exc}", file=sys.stderr)
+                continue
+            state.mark(item.key)
+            result.notified.append(item)
+            print(f"[sent] {item.body.splitlines()[0][:100]}")
+
+    return result
+
+
+def run_forever(cfg: dict[str, Any], state: State) -> int:
+    intervals = {
+        source["name"]: float(source.get("interval_seconds", DEFAULT_INTERVAL))
+        for source in cfg["sources"]
+    }
+    next_due = {name: 0.0 for name in intervals}
+    print(f"[run] polling {len(intervals)} source(s) — ctrl-c to stop")
+    try:
+        while True:
+            now = time.time()
+            due = [
+                source
+                for source in cfg["sources"]
+                if next_due[source["name"]] <= now
+            ]
+            if due:
+                run_once({**cfg, "sources": due}, state)
+                for source in due:
+                    next_due[source["name"]] = time.time() + intervals[source["name"]]
+            sleep_for = max(1.0, min(next_due.values()) - time.time())
+            time.sleep(min(sleep_for, 30.0))
+    except KeyboardInterrupt:
+        print("\n[stop] interrupted")
+        return 0
+
+
+# -------------------------------------------------------------------------- diag
+def diag(cfg: dict[str, Any]) -> int:
+    """Post a probe, then read the topic back. Tells apart the three failure hops."""
+    ntfy = cfg["ntfy"]
+    token = f"ticket-buzz-probe {int(time.time())} {secrets.token_hex(4)}"
+    url = f"{str(ntfy['server']).rstrip('/')}/{ntfy['topic']}"
+
+    print(f"1. publishing probe to {url}")
+    try:
+        publish(ntfy, Item(key=token, source="diag", title="ticket-buzz diag", body=token, url=""), 15)
+    except NotifyError as exc:
+        print(f"   FAIL publish: {exc}")
+        return 1
+    print("   OK   accepted by the server")
+
+    print(f"2. reading {ntfy['topic']} back")
+    # ntfy.sh cache propagation lags the publish by a few seconds; an immediate
+    # read-back races it and reports a false failure, so retry briefly.
+    feed = ""
+    for attempt in range(6):
+        try:
+            feed = fetch(f"{url}/json?poll=1&since=all", 15)
+        except FetchError:
+            feed = ""
+        if token in feed:
+            break
+        if attempt < 5:
+            time.sleep(3)
+    if token in feed:
+        print("   OK   probe is readable on the topic")
+    else:
+        print("   FAIL probe missing from the topic (wrong topic, auth, or a very long lag; retried ~15s)")
+        return 1
+
+    print("3. phone hop — cannot be checked from here")
+    print("   Check on the phone: ntfy received it, Air Relay has notification access,")
+    print("   and Air Relay shows the buzz in its own history.")
+    return 0
+
+
+# --------------------------------------------------------------------------- cli
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Poll ticket sources and buzz a Fitbit Air.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_cmd = sub.add_parser("run", help="poll the configured sources")
+    run_cmd.add_argument("--config", default="config.json")
+    run_cmd.add_argument("--once", action="store_true", help="single pass instead of looping")
+    run_cmd.add_argument("--dry-run", action="store_true", help="show hits without pushing")
+    run_cmd.add_argument(
+        "--seed",
+        action="store_true",
+        help="mark current items as seen without notifying (first-run baseline)",
+    )
+
+    test_cmd = sub.add_parser("test-notify", help="send one real test push")
+    test_cmd.add_argument("--config", default="config.json")
+
+    diag_cmd = sub.add_parser("diag", help="verify publish and read-back")
+    diag_cmd.add_argument("--config", default="config.json")
+
+    args = parser.parse_args(argv)
+
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 2
+
+    state = State(cfg.get("state_file", "state/seen.json"))
+
+    if args.command == "diag":
+        return diag(cfg)
+
+    if args.command == "test-notify":
+        try:
+            publish(
+                cfg["ntfy"],
+                Item(
+                    key="test",
+                    source="test-notify",
+                    title="ticket-buzz: test push",
+                    body="If your wrist buzzes, the whole chain works.",
+                    url="",
+                ),
+            )
+        except NotifyError as exc:
+            print(f"[error] {exc}", file=sys.stderr)
+            return 1
+        print("[sent] test push published - check the wrist, then Air Relay's history")
+        return 0
+
+    if args.once or args.seed:
+        result = run_once(cfg, state, dry_run=args.dry_run, seed=args.seed)
+        print(
+            f"[done] notified={len(result.notified)} "
+            f"failures={len(result.failures)} dry_run_skipped={result.dry_run_skipped} "
+            f"seeded={result.seeded}"
+        )
+        return 1 if result.failures else 0
+
+    return run_forever(cfg, state)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

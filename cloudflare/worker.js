@@ -3,8 +3,11 @@
 // The actual polling code still runs in GitHub Actions; this only presses
 // the "Run workflow" button every 10 minutes. No polling logic lives here.
 
+// NOTE: must match the workflow file path exactly. Renaming the workflow
+// (ticket-buzz.yml -> poll.yml) without updating this URL yields GitHub's
+// misleading 422 "Workflow does not have 'workflow_dispatch' trigger".
 const DISPATCH_URL =
-  "https://api.github.com/repos/samuelpalacioss/ticket-buzz/actions/workflows/ticket-buzz.yml/dispatches";
+  "https://api.github.com/repos/samuelpalacioss/ticket-buzz/actions/workflows/poll.yml/dispatches";
 
 export default {
   async scheduled(event, env) {

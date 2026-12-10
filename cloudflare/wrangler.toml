@@ -3,4 +3,4 @@ main = "worker.js"
 compatibility_date = "2024-11-01"
 
 [triggers]
-crons = ["3,13,23,33,43,53 * * * *"]
+crons = ["2,12,22,32,42,52 * * * *"]

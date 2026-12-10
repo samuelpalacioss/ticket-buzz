@@ -5,7 +5,7 @@ name: ticket-buzz
 
 on:
   schedule:
-    - cron: "3,13,23,33,43,53 * * * *"
+    - cron: "2,12,22,32,42,52 * * * *"
   workflow_dispatch:
     inputs:
       seed:

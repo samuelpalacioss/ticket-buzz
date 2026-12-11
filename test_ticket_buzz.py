@@ -227,6 +227,33 @@ class OfficialLinkTrust(ServerCase):
             "TICKETS https://reventa-a.example/1 https://rawayana.ticketmundo.com.ve/ "
             "https://reventa-b.example/2",
         ),
+        # The same official link followed by the punctuation prose puts after a
+        # URL, one alert per line. The last three are already outside URL_RE;
+        # they pin the prose set as a whole.
+        "/punctuation": (
+            200,
+            "TICKETS https://rawayana.ticketmundo.com.ve/,\n"
+            "TICKETS https://rawayana.ticketmundo.com.ve/.\n"
+            "TICKETS https://rawayana.ticketmundo.com.ve/;\n"
+            "TICKETS https://rawayana.ticketmundo.com.ve/:\n"
+            "TICKETS https://rawayana.ticketmundo.com.ve/!\n"
+            "TICKETS https://rawayana.ticketmundo.com.ve/?\n"
+            "TICKETS https://rawayana.ticketmundo.com.ve/]\n"
+            "TICKETS https://rawayana.ticketmundo.com.ve/}\n"
+            "TICKETS https://rawayana.ticketmundo.com.ve/>\n"
+            "TICKETS (https://rawayana.ticketmundo.com.ve/)\n"
+            "TICKETS 'https://rawayana.ticketmundo.com.ve/'\n"
+            'TICKETS "https://rawayana.ticketmundo.com.ve/"',
+        ),
+        "/punctuated-mixed": (
+            200,
+            "TICKETS https://reventa-caracas.example/t/9, then "
+            "https://rawayana.ticketmundo.com.ve/.",
+        ),
+        "/clean-path": (
+            200,
+            "TICKETS https://rawayana.ticketmundo.com.ve/comprar?zona=a&n=2",
+        ),
         "/tix-test": (200, "ok"),
     }
 
@@ -280,6 +307,80 @@ class OfficialLinkTrust(ServerCase):
         self.assertIn("https://reventa-b.example/2", warning)
         self.assertEqual(post["headers"].get("click"), "https://rawayana.ticketmundo.com.ve/")
 
+    def test_prose_punctuation_after_an_official_link_is_trimmed(self):
+        cfg = self.config(
+            sources=[
+                {
+                    "name": "band-site",
+                    "url": f"{self.base}/punctuation",
+                    "extract": {"type": "regex", "pattern": r"TICKETS[^<\n]*"},
+                }
+            ],
+            official_hosts=self.HOSTS,
+        )
+
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        posts = self.posts()
+        self.assertEqual(len(posts), 12, "every line is one alert; none may be dropped")
+        for post in posts:
+            snippet = post["body"].decode().splitlines()[0]
+            with self.subTest(snippet=snippet):
+                self.assertEqual(
+                    post["headers"].get("click"),
+                    "https://rawayana.ticketmundo.com.ve/",
+                    "prose punctuation must not reach the tap target",
+                )
+                self.assertNotIn(
+                    "NOT OFFICIAL",
+                    post["body"].decode(),
+                    "an official link followed by prose punctuation is still official",
+                )
+
+    def test_an_unlisted_link_is_named_without_its_prose_punctuation(self):
+        post = self.page("punctuated-mixed")
+        body = post["body"].decode()
+        warning = body.splitlines()[-1]
+        self.assertTrue(warning.startswith("NOT OFFICIAL"), warning)
+        self.assertIn("https://reventa-caracas.example/t/9", warning)
+        self.assertNotIn("t/9,", warning, "the named link must not carry the sentence's comma")
+        self.assertIn("the tap opens the official link above", warning)
+        self.assertEqual(post["headers"].get("click"), "https://rawayana.ticketmundo.com.ve/")
+
+    def test_a_clean_url_with_a_path_and_query_is_clicked_unchanged(self):
+        post = self.page("clean-path")
+        self.assertEqual(
+            post["headers"].get("click"),
+            "https://rawayana.ticketmundo.com.ve/comprar?zona=a&n=2",
+        )
+        self.assertNotIn("NOT OFFICIAL", post["body"].decode())
+
+    def test_a_hash_source_is_unaffected_by_an_allowlist(self):
+        # A hash source never picks a link, so the allowlist must not reach it:
+        # title, body and tap target stay the watched page, even when the page
+        # it fetched carries an unlisted link.
+        cfg = self.config(
+            sources=[
+                {
+                    "name": "band-site",
+                    "url": f"{self.base}/resale",
+                    "extract": {"type": "hash"},
+                }
+            ],
+            official_hosts=self.HOSTS,
+        )
+
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        posts = self.posts()
+        self.assertEqual(len(posts), 1, "the hash alert must never be dropped")
+        post = posts[0]
+        body = post["body"].decode()
+        self.assertEqual(post["headers"].get("title"), "band-site: page changed")
+        self.assertEqual(body, f"band-site changed. {self.base}/resale")
+        self.assertEqual(post["headers"].get("click"), f"{self.base}/resale")
+        self.assertNotIn("NOT OFFICIAL", body)
+
     def test_a_lookalike_host_is_not_official(self):
         post = self.page("lookalike")
         self.assertIn("NOT OFFICIAL", post["body"].decode())
@@ -318,6 +419,56 @@ class OfficialHostsValidation(unittest.TestCase):
     def test_a_bare_top_level_domain_is_a_config_error(self):
         with self.assertRaises(tb.ConfigError):
             tb.validate_config(self.config(["com"]))
+
+    def test_every_malformed_hostname_shape_is_a_config_error(self):
+        # A character blacklist let the shapes without ':', '/', '?' or '#'
+        # through, and each of them then matched no host at all: one typo
+        # became "flag every genuine link".
+        for bad in (
+            "rawayana..com",
+            "ra_wayana.com",
+            "rawayana,com",
+            "-rawayana.com",
+            "rawayana-.com",
+            ".com",
+            "com",
+            "https://rawayana.com/",
+            "rawayana.com:443",
+        ):
+            with self.subTest(entry=bad):
+                with self.assertRaises(tb.ConfigError):
+                    tb.validate_config(self.config([bad]))
+
+    def test_a_label_longer_than_63_characters_is_a_config_error(self):
+        with self.assertRaises(tb.ConfigError):
+            tb.validate_config(self.config([f"{'a' * 64}.com"]))
+
+    def test_a_domain_longer_than_253_characters_is_a_config_error(self):
+        # Four individually legal labels, but the whole name is too long.
+        too_long = ".".join(["a" * 63] * 4) + ".com"
+        self.assertGreater(len(too_long), 253)
+        with self.assertRaises(tb.ConfigError):
+            tb.validate_config(self.config([too_long]))
+
+    def test_real_domains_are_accepted_and_normalized_to_bare_lowercase(self):
+        hosts = tb.normalize_official_hosts(
+            ["rawayana.com", "TicketMundo.com.ve", "58-nation.com", ".rawayana.com"]
+        )
+        self.assertEqual(
+            hosts,
+            ("rawayana.com", "ticketmundo.com.ve", "58-nation.com", "rawayana.com"),
+        )
+
+    def test_the_shipped_allowlists_still_validate_unchanged(self):
+        here = Path(__file__).resolve().parent
+        for name in ("config.gh.json", "config.example.json"):
+            with self.subTest(config=name):
+                cfg = json.loads((here / name).read_text(encoding="utf-8"))
+                entries = cfg["official_hosts"]
+                self.assertEqual(
+                    tb.normalize_official_hosts(entries),
+                    tuple(str(entry).lower() for entry in entries),
+                )
 
     def test_a_host_with_a_port_or_path_is_a_config_error(self):
         for bad in ("ticketmundo.com.ve:443", "ticketmundo.com.ve/events"):

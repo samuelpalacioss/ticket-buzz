@@ -49,10 +49,25 @@ PRIORITIES = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5, "max": 5
 SILENT_PRIORITIES = {"min", "low"}
 
 URL_RE = re.compile(r"https?://[^\s<>\"')]+")
+# Punctuation prose leaves stuck to the end of a link. URL_RE already stops before
+# ' " < > and ), so the rest are trimmed after the match: an official link written
+# as "see https://rawayana.ticketmundo.com.ve/," would otherwise carry the comma
+# into the host and be flagged as unofficial. Only trailing characters go; a path
+# or query never loses a character it still needs.
+URL_TRAILING_PUNCT = ".,;:!?)]}>'\""
 # scheme, optional userinfo, host. The port, path, query and fragment are dropped.
 HOST_RE = re.compile(r"^https?://(?:[^/?#@]*@)?([^/?#:]+)", re.IGNORECASE)
 # Prefix kept stable so a keyword rule and a person can both spot it at a glance.
 NOT_OFFICIAL_PREFIX = "NOT OFFICIAL"
+# A DNS hostname label: 1-63 chars of a-z, 0-9 and '-', never starting or ending
+# with a hyphen. Labels are validated for real instead of against a character
+# blacklist: a blacklist let "rawayana..com", "ra_wayana.com", "rawayana,com"
+# and "-rawayana.com" through, and every one of them then matched no host at all,
+# so one typo flagged every genuine official link as unofficial. Non-ASCII is
+# refused too: a URL parser hands back the punycoded (xn--) form, which a raw
+# unicode label can never equal.
+LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+MAX_HOST_LEN = 253
 
 
 class ConfigError(Exception):
@@ -207,7 +222,7 @@ def normalize_official_hosts(value: Any) -> tuple[str, ...]:
         host = str(entry or "").strip().lower().lstrip(".").rstrip(".")
         if not host:
             raise ConfigError("official_hosts entries must be non-empty domains")
-        if any(bad in host for bad in ("://", "/", "?", "#", "@", ":", " ")):
+        if "://" in host or "/" in host:
             raise ConfigError(
                 f"official_hosts entry {entry!r} must be a bare domain, "
                 "with no scheme, port or path"
@@ -217,6 +232,17 @@ def normalize_official_hosts(value: Any) -> tuple[str, ...]:
                 f"official_hosts entry {entry!r} needs a dot, so it cannot allow "
                 "every host under a top-level domain"
             )
+        if len(host) > MAX_HOST_LEN:
+            raise ConfigError(
+                f"official_hosts entry {entry!r} is longer than {MAX_HOST_LEN} characters"
+            )
+        for label in host.split("."):
+            if not LABEL_RE.match(label):
+                raise ConfigError(
+                    f"official_hosts entry {entry!r} is not a hostname: "
+                    f"{label!r} is not a valid label of 1-63 letters, digits or "
+                    "inner hyphens"
+                )
         hosts.append(host)
     return tuple(hosts)
 
@@ -251,6 +277,11 @@ def host_is_official(host: str, official_hosts: list[str] | tuple[str, ...] = ()
     return False
 
 
+def _trim_url(url: str) -> str:
+    """Drop the prose punctuation a URL regex catches at the end of a link."""
+    return url.rstrip(URL_TRAILING_PUNCT)
+
+
 def choose_url(
     text: str, official_hosts: list[str] | tuple[str, ...] = ()
 ) -> tuple[str, list[str]]:
@@ -260,9 +291,10 @@ def choose_url(
     text beats an earlier unlisted one, because pages routinely put a resale
     banner above the official link. With no allowlist configured the first link
     is treated as the one to open and nothing is flagged, so existing configs
-    behave exactly as before.
+    behave exactly as before. Trailing prose punctuation is trimmed before the
+    host is read and before the link is handed back as a tap target.
     """
-    urls = [match.group(0) for match in URL_RE.finditer(text)]
+    urls = [_trim_url(match.group(0)) for match in URL_RE.finditer(text)]
     if not urls:
         return "", []
     if not official_hosts:

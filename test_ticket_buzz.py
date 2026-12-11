@@ -218,6 +218,10 @@ class OfficialLinkTrust(ServerCase):
             "TICKETS https://reventa-caracas.example/t/9 then https://rawayana.ticketmundo.com.ve/",
         ),
         "/lookalike": (200, "TICKETS ON SALE https://ticketmundo.com.ve.evil.example/t/9"),
+        "/backslash": (
+            200,
+            "TICKETS ON SALE https://reventa-caracas.example\\@ticketmundo.com.ve/t/9",
+        ),
         "/many": (
             200,
             "TICKETS https://reventa-a.example/1 https://rawayana.ticketmundo.com.ve/ "
@@ -280,6 +284,13 @@ class OfficialLinkTrust(ServerCase):
         post = self.page("lookalike")
         self.assertIn("NOT OFFICIAL", post["body"].decode())
         self.assertEqual(post["headers"].get("click"), f"{self.base}/lookalike")
+
+    def test_a_backslash_before_the_at_sign_is_not_official(self):
+        # Browsers and the ntfy app open reventa-caracas.example here, so the
+        # allowlisted host must not be read out of the userinfo lookalike.
+        post = self.page("backslash")
+        self.assertIn("NOT OFFICIAL", post["body"].decode())
+        self.assertEqual(post["headers"].get("click"), f"{self.base}/backslash")
 
     def test_without_an_allowlist_links_are_passed_through_unflagged(self):
         post = self.page("resale", official_hosts=None)

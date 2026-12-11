@@ -222,7 +222,16 @@ def normalize_official_hosts(value: Any) -> tuple[str, ...]:
 
 
 def url_host(url: str) -> str:
-    """Host of an http(s) URL, lowercased, without userinfo or port."""
+    """Host of an http(s) URL, lowercased, without userinfo or port.
+
+    A link containing a backslash is refused rather than parsed: WHATWG parsers
+    (every browser, and the ntfy app handing the click to the OS) treat a
+    backslash as a slash in http(s), so
+    https://reventa.example\\@ticketmundo.com.ve/ opens reventa.example. A naive
+    userinfo split reads the allowlisted host there.
+    """
+    if "\\" in (url or ""):
+        return ""
     match = HOST_RE.match(url or "")
     return (match.group(1) if match else "").lower().rstrip(".")
 

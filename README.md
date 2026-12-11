@@ -59,6 +59,15 @@ Tests: `python -m unittest test_ticket_buzz -v` (16 tests, no network access nee
 **Prefer `regex` over `hash`.** `hash` fires on *any* byte change — timestamps, ad rotation,
 A/B markup — so it is noisy on real sites. Use it only for a page with no stable anchor.
 
+**Make every match actionable.** The shipped `config.gh.json` matches the band's inline tour
+rows (`['ca','2026-12-12','Caracas, VE',…,'https://…']`) and its reveal timer
+(`const REVEAL_AT = '…'`), not bare keywords: every match must carry a date or a link, because
+the match text is what gets hashed and what the notification shows. A fragment like
+`REVEAL_AT);` can never change, so keying on it watches nothing and alerts with nothing to
+open. `test_ticket_buzz.py` fails if a shipped pattern ever emits a match with neither.
+`rawayana.com/tour` is deliberately **not** a separate source: it serves the byte-identical
+body as the homepage, so it would only re-watch the same bytes.
+
 ## The silent-notification trap (the reason for the priority guard)
 
 Air Relay's rule, straight from its own listing: *notifications your phone keeps silent stay
@@ -121,7 +130,7 @@ strength:
 
 | Source | Watcher | Path to your wrist |
 | --- | --- | --- |
-| `rawayana.com` (incl. reveal timers in the page code), `rawayana.com/tour`, the Seated tour API, `dondeeselafter.com`, `58-nation.com`, `ticketmundo.com.ve` | This poller, every 5 min in GitHub Actions | ntfy push -> Air Relay "ntfy app" rule |
+| `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com`, `58-nation.com`, `ticketmundo.com.ve` | This poller, every minute via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
 | X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok only | Grok message -> Grok app push -> Air Relay "Grok app" keyword rule |
 
 X and Instagram are deliberately **not** in `config.gh.json`: a cloud runner polling them hits
@@ -150,11 +159,11 @@ In GitHub Actions: tick `seed` on the first manual run.
 
 ### Latency, honestly
 
-Websites: ~5 min (Actions cron) + seconds to your wrist. Social: your Grok cadence at :01/:31
-means up to ~30 min worst case. If the drop is announced on Instagram first, Grok is the
-bottleneck, not the band - tightening that schedule (if your Grok plan allows) is worth more
-than anything else here. The buzz only tells you to open the link; checking Caracas zones and
-prices and buying stays manual, on purpose.
+Websites: ~1 min (Cloudflare cron dispatcher) + seconds to your wrist. Social: your Grok
+cadence at :01/:31 means up to ~30 min worst case. If the drop is announced on Instagram first,
+Grok is the bottleneck, not the band - tightening that schedule (if your Grok plan allows) is
+worth more than anything else here. The buzz only tells you to open the link; checking Caracas
+zones and prices and buying stays manual, on purpose.
 
 ## Scheduling on Windows
 
@@ -213,5 +222,5 @@ Caveats, honestly:
 - GitHub's scheduler may simply never fire for a given workflow (observed here: zero
   `schedule` runs). If runs don't appear on their own, use the external dispatcher in
   `cloudflare/README-dispatcher.md` — a Cloudflare cron that dispatches this workflow
-  every 10 minutes. The native cron is left in place; double-firing is harmless
+  every minute. The native cron is left in place; double-firing is harmless
   (concurrency group + seen-state dedupe).

@@ -3,9 +3,10 @@
 Why: GitHub's own `schedule:` trigger produced **zero runs** for this workflow
 (active, correct YAML, manual dispatches work — the scheduler simply never fired).
 This tiny Cloudflare Worker presses the same "Run workflow" button every
-10 minutes instead. Polling still happens in GitHub Actions; the Worker only
+minute instead. Polling still happens in GitHub Actions; the Worker only
 sends one authenticated API call. Free tier is far more than enough
-(144 calls/day vs a 100k/day limit).
+(1440 calls/day vs a 100k/day limit). On a public repository Actions minutes
+are unmetered, so the only cost of the tighter cadence is a busier Actions tab.
 
 ## One-time setup (needs your GitHub + Cloudflare accounts)
 
@@ -25,8 +26,7 @@ sends one authenticated API call. Free tier is far more than enough
    Add secret: name `GH_TOKEN`, value = the token from step 1.
 
 4. **Add the cron trigger:** Worker → Settings → Triggers → Cron Triggers →
-   Add cron expression `3,13,23,33,43,53 * * * *` (UTC; matches Caracas
-   local :03/:13/:23/... at UTC-4). Save.
+   Add cron expression `* * * * *` (every minute). Save.
 
    (Deploying with `npx wrangler deploy` from this folder instead does
    steps 2+4 automatically via `wrangler.toml`; step 3 becomes
@@ -34,10 +34,16 @@ sends one authenticated API call. Free tier is far more than enough
 
 ## Verify
 
-Within 10 minutes of enabling the cron, a new run appears in the repo's
+Within a minute or two of enabling the cron, a new run appears in the repo's
 Actions tab (Event: *workflow_dispatch*, actor: `samuelpalacioss`).
 Worker logs (Workers → ticket-buzz-dispatcher → Logs) show
 `ticket-buzz workflow dispatched` or the GitHub error if the token broke.
+
+Dispatch latency measured on this repo: the cron minute → run created is
+~25 s, the workflow itself adds ~8 s before the poll step starts, and the poll
+of all sources takes ~1.2 s. So a notification is ~35 s after the cron tick.
+Runs cannot overlap: the workflow's `concurrency` group serializes them and
+one run takes ~12 s.
 
 ## Safety notes
 

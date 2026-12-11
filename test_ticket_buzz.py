@@ -409,5 +409,99 @@ class SeedMode(ServerCase):
         self.assertEqual(self.posts(), [])
 
 
+class ShippedRawayanaPatterns(ServerCase):
+    """Pins the pattern shipped in config.gh.json against the real page shape.
+
+    The band's homepage inlines its tour array and a reveal timer, e.g.
+
+        const REVEAL_AT = '2026-12-09T21:25:00-05:00'; // ... Caracas)
+        ['ca','2026-12-10','Panama, PA','Estadio Rommel Fernandez','https://...']
+
+    A match must carry information: a date or a link. A bare code fragment can
+    never change, so it either stays silent forever or buzzes with nothing to act on.
+    """
+
+    REVEAL = "  const REVEAL_AT = '2026-12-09T21:25:00-05:00'; // visible desde ya (9:25 PM New York / 10:25 PM Caracas)\n"
+    PARSE = "    const t = Date.parse(REVEAL_AT);\n"
+    PANAMA_ROW = "    ['ca','2026-12-10','Panama, PA','Estadio Rommel Fernandez','https://ex.com/t/pa'],\n"
+    CARACAS_ROW = "    ['ca','2026-12-12','Caracas, VE','Estadio Monumental','https://ex.com/t/caracas'],\n"
+
+    page_body = ""
+    routes = {
+        "/home": (200, lambda captured: ShippedRawayanaPatterns.page_body),
+        "/tix-test": (200, "ok"),
+    }
+
+    def page(self, reveal=None, extra_rows=""):
+        return (
+            "<html><script>\n"
+            + (self.REVEAL if reveal is None else reveal)
+            + self.PARSE
+            + "  const TOUR = [\n"
+            + self.PANAMA_ROW
+            + extra_rows
+            + "  ];\n"
+            "</script></html>"
+        )
+
+    def shipped_config(self):
+        """Real config.gh.json, with the band source repointed at the fixture."""
+        root = Path(__file__).resolve().parent
+        shipped = json.loads((root / "config.gh.json").read_text(encoding="utf-8"))
+        home = [s for s in shipped["sources"] if "rawayana.com" in s["url"]]
+        cfg = self.config(sources=[dict(s, url=f"{self.base}/home") for s in home])
+        return shipped, cfg, home
+
+    def snippets(self):
+        return [c["body"].decode().splitlines()[0] for c in self.posts()]
+
+    def test_shipped_config_watches_the_band_page_once(self):
+        _, _, home = self.shipped_config()
+
+        self.assertEqual(
+            len(home), 1,
+            "rawayana.com must be watched once: /tour serves the byte-identical body",
+        )
+
+    def test_every_match_carries_a_date_or_a_link(self):
+        _, cfg, _ = self.shipped_config()
+        type(self).page_body = self.page()
+
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        published = self.snippets()
+        self.assertTrue(published, "the reveal timer must be seen at all")
+        for snippet in published:
+            self.assertRegex(
+                snippet, r"\d{4}-\d{2}-\d{2}|https?://",
+                f"inert match published, it can never change: {snippet!r}",
+            )
+
+    def test_a_caracas_row_buzzes_with_its_ticket_link(self):
+        _, cfg, _ = self.shipped_config()
+        type(self).page_body = self.page()
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+        self.assertEqual(self.posts(), [], "seeding must never publish")
+
+        type(self).page_body = self.page(extra_rows=self.CARACAS_ROW)
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(len(self.posts()), 1, "a new Caracas row must buzz exactly once")
+        self.assertIn("https://ex.com/t/caracas", self.snippets()[0])
+
+    def test_a_moved_reveal_timer_buzzes_again(self):
+        _, cfg, _ = self.shipped_config()
+        type(self).page_body = self.page()
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+        self.assertEqual(self.posts(), [])
+
+        moved = "  const REVEAL_AT = '2026-12-12T10:00:00-05:00'; // visible desde ya\n"
+        type(self).page_body = self.page(reveal=moved)
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(len(self.posts()), 1, "a moved reveal timer must buzz")
+        self.assertIn("2026-12-12T10:00:00-05:00", self.snippets()[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

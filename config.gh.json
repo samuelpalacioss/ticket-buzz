@@ -14,17 +14,7 @@
       "timeout_seconds": 15,
       "extract": {
         "type": "regex",
-        "pattern": "(caracas|entradas|\\bboletos\\b|reveal_at)[^<\\n]{0,240}",
-        "ignore_case": true
-      }
-    },
-    {
-      "name": "rawayana tour",
-      "url": "https://www.rawayana.com/tour",
-      "timeout_seconds": 15,
-      "extract": {
-        "type": "regex",
-        "pattern": "(caracas|entradas|\\bboletos\\b)[^<\\n]{0,240}",
+        "pattern": "reveal_at\\s*=\\s*'[^'\\n]+'[^\\n]*|\\[[^\\]\\n]*caracas[^\\]\\n]*\\]|(?:entradas|boletos)[^\\n]*https?://\\S+",
         "ignore_case": true
       }
     },

@@ -39,12 +39,30 @@
       }
     },
     {
-      "name": "ticketmundo",
+      "name": "ticketmundo home landings",
       "url": "https://ticketmundo.com.ve/",
       "timeout_seconds": 15,
       "extract": {
         "type": "regex",
-        "pattern": "rawayana[^<\\n]{0,240}",
+        "pattern": "https://[a-z0-9-]{3,40}\\.ticketmundo\\.com\\.ve/"
+      }
+    },
+    {
+      "name": "ticketmundo conciertos landings",
+      "url": "https://conciertos.ticketmundo.com.ve/",
+      "timeout_seconds": 15,
+      "extract": {
+        "type": "regex",
+        "pattern": "https://[a-z0-9-]{3,40}\\.ticketmundo\\.com\\.ve/"
+      }
+    },
+    {
+      "name": "ticketmundo rawayana landing",
+      "url": "https://rawayana.ticketmundo.com.ve/",
+      "timeout_seconds": 15,
+      "extract": {
+        "type": "regex",
+        "pattern": "rawayana[^<\n]{0,240}",
         "ignore_case": true
       }
     },

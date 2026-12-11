@@ -621,5 +621,218 @@ class DondeEsElAfterTourSentinel(ServerCase):
         self.assertEqual(self.posts(), [], "a static shell must never buzz on its labels")
 
 
+class TicketmundoLandingWatch(ServerCase):
+    """Ticketmundo is a Next.js app and every discoverable event is its own
+    landing subdomain, e.g. `https://losmesoneros.ticketmundo.com.ve/`.
+
+    Two live findings pinned this design (2026-12-12):
+
+    * Los Mesoneros is a concert linked from the HOMEPAGE but absent from
+      the conciertos tab; its display name is not in the HTML at all -- only
+      the href. A text pattern like `rawayana...` is blind to exactly this
+      case, on either page.
+    * De La Rose (`delarose.ticketmundo.com.ve`, a live event) is linked
+      from NO server-rendered page at all: not the homepage, not the
+      conciertos tab, not the sitemap (static pages only), and the site
+      search renders client-side. No listing watch can catch that case.
+      What can: a canary on the candidate landing itself. Ticketmundo has
+      no wildcard DNS (a random subdomain does not resolve), so
+      `rawayana.ticketmundo.com.ve` fails as a named, expected failure
+      every run until the landing is created -- then the `hash` source sees
+      real bytes and buzzes, possibly before any listing links it. Plain
+      artist-name slugs are the common case (delarose, losmesoneros,
+      carlosjelambi) but not guaranteed (moratenvenezuela, lasso2027).
+
+    So each watched page is keyed on landing links, not names:
+    `https://<slug>.ticketmundo.com.ve/`. A new link on either page means a
+    new event landing, and the match *is* the link to open. No `hash` source
+    works anywhere on Ticketmundo: every page embeds a server-render clock
+    (`\"$D2026-12-11T16:18:11.484Z\"`), so the whole body churns on every
+    rebuild and a hash would buzz on the clock, not on events. The canary
+    therefore keys on the band's name once the candidate landing exists --
+    its own page is the one place the name is guaranteed, and a new match
+    (e.g. an \"on sale\" line appearing) re-buzzes on the day it matters.
+    """
+
+    HOME = (
+        '<a href="https://moratenvenezuela.ticketmundo.com.ve/"><article>Morat</article></a>'
+        '<a href="https://conciertos.ticketmundo.com.ve/">conciertos</a>'
+    )
+    HOME_WITH_MESONEROS = (
+        HOME
+        + '<a href="https://losmesoneros.ticketmundo.com.ve/"><article></article></a>'
+    )
+    CONCIERTOS = (
+        '<a href="https://moratenvenezuela.ticketmundo.com.ve/"><figure></figure></a>'
+    )
+    CONCIERTOS_NEW_LANDING = (
+        CONCIERTOS
+        + '<a href="https://rawayanaenvenezuela.ticketmundo.com.ve/"><figure></figure></a>'
+    )
+
+    HOME_URL = "https://ticketmundo.com.ve/"
+    CONCIERTOS_URL = "https://conciertos.ticketmundo.com.ve/"
+    CANDIDATE_URL = "https://rawayana.ticketmundo.com.ve/"
+    home_body = ""
+    listing_body = ""
+    candidate_body = ""
+    routes = {
+        "/home": (200, lambda captured: TicketmundoLandingWatch.home_body),
+        "/listing": (200, lambda captured: TicketmundoLandingWatch.listing_body),
+        "/tix-test": (200, "ok"),
+    }
+
+    def shipped_sources(self):
+        root = Path(__file__).resolve().parent
+        shipped = json.loads((root / "config.gh.json").read_text(encoding="utf-8"))
+        return [s for s in shipped["sources"] if "ticketmundo" in s["name"]]
+
+    def watch_config(self):
+        routes_by_url = {
+            self.HOME_URL: f"{self.base}/home",
+            self.CONCIERTOS_URL: f"{self.base}/listing",
+            self.CANDIDATE_URL: f"{self.base}/candidate",
+        }
+        sources = [
+            dict(s, url=routes_by_url.get(s["url"], f"{self.base}/listing"))
+            for s in self.shipped_sources()
+        ]
+        return self.config(sources=sources)
+
+    def bodies(self):
+        return [c["body"].decode() for c in self.posts()]
+
+    def test_ships_landing_watch_on_home_and_conciertos_plus_hash_fallback(self):
+        found = self.shipped_sources()
+
+        self.assertEqual(
+            len(found), 3, "two listing pages, plus the candidate-landing canary"
+        )
+        by_url = {}
+        for source in found:
+            by_url.setdefault(source["url"], []).append(source["extract"]["type"])
+        self.assertEqual(
+            by_url.get(self.HOME_URL), ["regex"],
+            "the homepage links events (Los Mesoneros) the conciertos tab misses",
+        )
+        self.assertEqual(
+            by_url.get(self.CONCIERTOS_URL), ["regex"],
+            "every card carries a landing link: that is the one stable anchor",
+        )
+        self.assertEqual(
+            by_url.get(self.CANDIDATE_URL), ["regex"],
+            "the candidate landing is watched on its own content: a hash would "
+            "buzz on the embedded render clock",
+        )
+        for source in found[:2]:
+            self.assertIn(
+                "ticketmundo", source["extract"]["pattern"],
+                "key on landing links, not names: names are not in the bytes",
+            )
+        self.assertIn(
+            "rawayana", found[2]["extract"]["pattern"],
+            "the canary keys on the band's name, guaranteed on the band's own landing",
+        )
+
+    def test_a_new_home_landing_alerts_with_its_link(self):
+        cfg = self.watch_config()
+        type(self).home_body = self.HOME
+        type(self).listing_body = self.CONCIERTOS
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+        self.assertEqual(self.posts(), [], "seeding must never publish")
+
+        type(self).home_body = self.HOME_WITH_MESONEROS
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        bodies = self.bodies()
+        self.assertEqual(
+            len(bodies), 1,
+            "a new landing on the homepage must buzz exactly once (the Los Mesoneros case)",
+        )
+        self.assertIn(
+            "losmesoneros.ticketmundo.com.ve", bodies[0],
+            "the match is the link: the alert must carry the landing to open",
+        )
+
+    def test_a_new_concerts_tab_landing_alerts(self):
+        cfg = self.watch_config()
+        type(self).home_body = self.HOME
+        type(self).listing_body = self.CONCIERTOS
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+        self.assertEqual(self.posts(), [])
+
+        type(self).listing_body = self.CONCIERTOS_NEW_LANDING
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        bodies = self.bodies()
+        self.assertEqual(
+            len(bodies), 1, "a new landing on the conciertos tab buzzes exactly once"
+        )
+        self.assertIn(
+            "rawayanaenvenezuela.ticketmundo.com.ve", bodies[0],
+            "the match is the link: the alert must carry the landing to open",
+        )
+
+    def test_the_dead_candidate_landing_does_not_block_real_alerts(self):
+        cfg = self.watch_config()
+        type(self).home_body = self.HOME
+        type(self).listing_body = self.CONCIERTOS
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+        self.assertEqual(self.posts(), [], "seeding must never publish")
+
+        # /candidate is not in routes: the fixture server 404s it, which is
+        # what the real subdomain does until Ticketmundo creates it.
+        type(self).home_body = self.HOME_WITH_MESONEROS
+        result = tb.run_once(cfg, tb.State(self.state_path))
+
+        bodies = self.bodies()
+        self.assertEqual(len(bodies), 1, "a dead canary must not block live sources")
+        self.assertTrue(
+            result.failures[0].startswith("ticketmundo rawayana landing"),
+            f"the dead canary is an expected, named failure: {result.failures}",
+        )
+
+    def test_a_live_candidate_landing_alerts(self):
+        cfg = self.watch_config()
+        type(self).home_body = self.HOME
+        type(self).listing_body = self.CONCIERTOS
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+        self.assertEqual(self.posts(), [])
+
+        # Flip the canary from dead (404) to live, the way the real
+        # subdomain appears: DNS starts resolving and serving the landing.
+        _Handler.routes["/candidate"] = (
+            200, lambda captured: TicketmundoLandingWatch.candidate_body
+        )
+        type(self).candidate_body = (
+            "<h1>Rawayana: Caracas</h1>"
+            "<a href=\"https://rawayana.ticketmundo.com.ve/comprar\">Comprar entradas</a>"
+        )
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        bodies = self.bodies()
+        self.assertTrue(bodies, "the landing appearing must buzz")
+        self.assertTrue(
+            any("Rawayana: Caracas" in b for b in bodies),
+            "the buzz carries the band's own text",
+        )
+        for body in bodies:
+            self.assertIn(
+                f"{self.base}/candidate", body, "every alert must carry the landing to open"
+            )
+
+    def test_unchanged_pages_are_silent(self):
+        cfg = self.watch_config()
+        type(self).home_body = self.HOME_WITH_MESONEROS
+        type(self).listing_body = self.CONCIERTOS_NEW_LANDING
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(
+            self.posts(), [], "static pages must never buzz on their own bytes"
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

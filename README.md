@@ -55,6 +55,7 @@ Tests: `python -m unittest test_ticket_buzz -v` (16 tests, no network access nee
 | `sources[].interval_seconds` | Loop mode: how often to re-check this source |
 | `sources[].extract.type` | `regex` (one item per match) or `hash` (notify on any page change) |
 | `sources[].extract.pattern` | Regex. Put your signal words here: `tickets\|on sale\|presale` |
+| `official_hosts` | Optional allowlist of bare domains. A link on one of these — or on a subdomain, so `ticketmundo.com.ve` covers `rawayana.ticketmundo.com.ve` — wins the tap target; every other link in the same match is named in the body on a `NOT OFFICIAL` line. Entries must be bare domains: a full URL, a port, a path, or a dotless entry like `com` is a config error. Unset means pass the first link through, exactly as before. See *Official links vs resale* below |
 
 **Prefer `regex` over `hash`.** `hash` fires on *any* byte change — timestamps, ad rotation,
 A/B markup — so it is noisy on real sites. Use it only for a page with no stable anchor.
@@ -153,7 +154,11 @@ strength:
 | Source | Watcher | Path to your wrist |
 | --- | --- | --- |
 | `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com/rawayana-tour`, Ticketmundo landing links on the homepage **and** the conciertos tab (+ a `hash` fallback there), `58-nation.com` | This poller, every minute via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
-| X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok only | Grok message -> Grok app push -> Air Relay "Grok app" keyword rule |
+| X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok (the socials no cloud runner can reach logged in) | Grok message -> Grok app push -> Air Relay "Grok app" keyword rule |
+
+The two watchers overlap on purpose: Grok also reads `58-nation.com` and Ticketmundo, because an
+announcement is judged from posts, not from page bytes. Dedupe is per watcher, so an
+announcement can buzz twice — see *The Grok routine* below.
 
 ### Source health (verified 2026-12-11)
 
@@ -201,18 +206,68 @@ record the current page as the baseline — treat that buzz as the end-to-end pr
 X and Instagram are deliberately **not** in `config.gh.json`: a cloud runner polling them hits
 login walls and bot blocks, so that path would fail silently. Grok already watches them logged-in.
 
-### Tell the Grok routine two things
+### Official links vs resale (why `official_hosts` exists)
 
-Paste this into the routine that checks at :01 and :31:
+The alert's tap target used to be the first `http(s)` link in the matched text, whatever host it
+belonged to. That is fine until a page carries a resale or affiliate banner *above* the official
+link: the buzz then looks identical and opens the wrong site on the one day it matters.
 
-> Watch only X (@Rawayana) and Instagram (@rawayana, @58nation). The websites are covered by
-> another watcher every 5 minutes, so ignore them to avoid duplicate alerts. If you find a
-> ticket/buy link for Caracas, start your message to me with the word TICKETS and include the
-> link. Do not check prices unless I ask.
+`official_hosts` fixes the ordering and the labelling, and deliberately **never suppresses the
+alert** — a silent miss on the day tickets drop is the failure this whole script exists to
+prevent:
 
-Then in Air Relay, add a keyword rule on the **Grok app**: keyword `TICKETS`, strongest pattern.
-Every other Grok message stays silent on the wrist; only ticket finds buzz. The websites path
-uses the **ntfy app** rule instead, since those alerts arrive as ntfy notifications.
+- a link on an allowlisted host wins the tap, even when an unlisted one appears before it;
+- every unlisted link is named in the body on a `NOT OFFICIAL` line, so you see what the page
+  tried to sell you — the line lists the links themselves, never a bare "this link";
+- that line says what a tap does: *the tap opens the official link above*, or *the tap opens the
+  watched page, not this link* when the match holds no official link at all;
+- with no allowlisted link at all, the tap falls back to the watched page;
+- matching is dot-anchored: `ticketmundo.com.ve` allows `rawayana.ticketmundo.com.ve` but never
+  `ticketmundo.com.ve.example.net`, so a lookalike domain cannot pass itself off as official;
+- a malformed entry is a config error (exit 2), not a silent no-op — a full URL, a port, a path or
+  a dotless entry like `com` would otherwise mark every genuine link unofficial.
+
+The shipped list is `ticketmundo.com.ve`, `rawayana.com`, `58-nation.com` and `seated.com`.
+`dondeeselafter.com` is deliberately absent: it is a third-party aggregator, not an official
+source.
+
+### The Grok routine: the narrator, not the tripwire
+
+Two watchers cover the band and they are not interchangeable. This poller is the tripwire —
+cheap, every minute, link-only, and blind to meaning. Grok is the narrator: it reads official
+posts logged in, so it can say what a post *means*, and it is the only one of the two that can
+read a price table, because Ticketmundo renders zone and fee data client-side.
+
+The routine, hourly at :01 from 07:01 to 23:01 Caracas time:
+
+> Watch for Rawayana's 2027 Venezuela shows, expected in Caracas in early April 2027.
+> Check 58 Nation first — Instagram @58nation and 58-nation.com — then Rawayana's X
+> (@Rawayana), Instagram (@rawayana) and rawayana.com/tour, then Ticketmundo. Only official
+> posts count. Stay quiet unless something important comes out: the date or venue, when sales
+> start, or tickets going on sale. When tickets go on sale, send every Caracas zone with base
+> price, service fees and total per ticket, plus the official buy link, and flag any scam or
+> resale link you see. Never buy, log in, join a queue or contact anyone.
+
+Why that order:
+
+- **58 Nation first.** They are the official Venezuelan producer, so their announcement is the
+  source of truth and it usually lands before the band reposts it.
+- **The band second.** `rawayana.com/tour` serves the same body as the homepage — treat them as
+  one page, not two.
+- **Ticketmundo last.** It is the sales platform: it moves when sales open, not when the show is
+  announced.
+
+**Overlap is deliberate, so expect the occasional double alert.** Grok also watches
+`58-nation.com` and Ticketmundo, which this poller already watches, and dedupe is per-watcher.
+On announcement day, one buzz from each path is normal. Keep them distinguishable in Air Relay:
+keyword `TICKETS` on the **Grok app**, and the plain **ntfy app** rule for this poller.
+
+**`TICKETS` as the first word is the wrist contract.** Air Relay fires the Grok rule only on
+that keyword, so every other Grok message stays silent on your wrist by construction. And the
+hourly window is a real gap: an announcement at 02:00 Caracas waits until 07:01.
+
+**What Grok must not do.** Never buy, log in, join a queue or contact anyone. The buzz only
+tells you to open the link; buying stays manual, always.
 
 ### Seeding (first run only)
 
@@ -224,11 +279,12 @@ In GitHub Actions: tick `seed` on the first manual run.
 
 ### Latency, honestly
 
-Websites: ~1 min (Cloudflare cron dispatcher) + seconds to your wrist. Social: your Grok
-cadence at :01/:31 means up to ~30 min worst case. If the drop is announced on Instagram first,
-Grok is the bottleneck, not the band - tightening that schedule (if your Grok plan allows) is
-worth more than anything else here. The buzz only tells you to open the link; checking Caracas
-zones and prices and buying stays manual, on purpose.
+Websites: ~1 min (Cloudflare cron dispatcher) + seconds to your wrist. Social: the Grok routine
+runs hourly between 07:01 and 23:01 Caracas, so worst case is ~60 min inside that window and
+nothing at all overnight. If the drop is announced on Instagram first, Grok is the bottleneck,
+not the band — tightening that schedule (if your Grok plan allows) is worth more than anything
+else here. Grok reports the Caracas zone/price breakdown; this poller's buzz only tells you to
+open the link, and buying stays manual on purpose.
 
 ## Scheduling on Windows
 
@@ -242,8 +298,9 @@ This keeps the PC in the loop: if it is off or asleep, nothing polls.
 
 So the PC does not need to stay on, this folder is also a ready-made GitHub repository:
 
-- `.github/workflows/ticket-buzz.yml` - runs every 5 minutes (`*/5 * * * *`, GitHub's minimum)
-  plus manual runs from the Actions tab.
+- `.github/workflows/poll.yml` - the vestigial GitHub fallback, 6 runs/hour
+  (`2,12,22,32,42,52 * * * *`), plus manual runs from the Actions tab. The Cloudflare cron in
+  `cloudflare/` is the real driver; this one only exists in case the external dispatcher dies.
 - `config.gh.json` - committed config with an **empty** topic on purpose.
 - `state/seen.json` - seen-item state. The workflow commits it back after a run that notified,
   so the same ticket is never alerted twice.
@@ -277,9 +334,9 @@ running) within Bluetooth range of the Air.
 
 Caveats, honestly:
 
-- 5 minutes is GitHub's floor, and scheduled runs can slip by several minutes under load.
-  Your alert latency is now ~5 min + a few seconds, instead of 60-120 s locally. Still far
-  better than a cloud agent polling a web page every ~15 minutes.
+- The committed cron is every 10 minutes, and scheduled runs can slip by several minutes under
+  load. Your alert latency through this path is ~10 min + a few seconds, instead of ~1 min via
+  the Cloudflare dispatcher. Still far better than a cloud agent polling a page every ~15 min.
 - The bot commits to `main`, so that branch must accept pushes from the workflow token
   (leave it unprotected).
 - If alerts ever stop for weeks, check the Actions tab: GitHub can pause scheduled workflows

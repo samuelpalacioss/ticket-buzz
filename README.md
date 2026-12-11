@@ -91,8 +91,30 @@ Four taps, once, on the phone:
    Optionally allow background use without restrictions if its Home screen suggests it —
    otherwise Android may pause it once the screen has been off a while.
 
-**In the ntfy Android app, turn on "instant delivery"** (its foreground service). Without it
-messages arrive via FCM and can be delayed by minutes to hours — fatal for a ticket drop.
+**In the ntfy Android app, turn instant delivery on *for this subscription*.** It is not a
+Settings toggle any more: open the topic list, **long-press the subscription → Settings**, and
+toggle **Instant delivery**. The app then holds its own connection instead of waiting for
+Firebase, and you get a permanent **"Subscription Service"** notification in the shade — that
+notification *is* the proof it engaged; no notification means you are still on FCM.
+
+Why this matters concretely: the app uses Firebase only for `ntfy.sh`, and Firebase routinely
+delivers minutes to hours late, or not until you open the app. Observed here: pushes published
+at 15:28 and 15:33 sat unread on the server until the topic was opened, then arrived in ~1 s
+once instant delivery was on — with the screen locked and the app swiped out of recents.
+
+Then, in the same subscription settings:
+
+- **Keep alerting for highest priority → ON.** It reads "max priority notifications only alert
+  once" while off, so a single buzz is all you get for an alert you may not feel.
+- **Alert when disconnected → alert me.** The default ("never notify") makes a dead connection
+  silent by design, which is the failure mode this whole file exists to avoid.
+
+Give **Air Relay** the same treatment as ntfy: battery **Unrestricted** plus notification
+access. It is the app that posts to the band, so Android pausing *it* silences the wrist even
+while the phone is buzzing.
+
+The phone needs some data connection (WiFi or mobile) — instant delivery rides a websocket over
+whatever is up, and reconnects within seconds when the network changes.
 
 **Do Not Disturb:** ntfy's channel can be set to override DND, but only if you enable that
 per channel. Otherwise DND can swallow the alert before Air Relay ever sees it.
@@ -218,6 +240,13 @@ Setup, once:
    as seen, so your first real run does not buzz you for old news. A missing/wrong secret fails
    loudly (exit 2) instead of silently not buzzing. Then run it once more without `seed` and
    with `test-notify` locally to prove the wrist path.
+
+**Verify the wrist path properly, once.** `test-notify` proves publishing and read-back; it
+proves nothing about delivery. And testing with the ntfy app open always passes, because a
+foreground app receives regardless. So close ntfy from recents, lock the screen, put the phone
+down, and only then publish — or schedule the push (`X-Delay: 150s`) so it lands while you are
+deliberately not touching the phone. Expect the notification and the buzz within seconds, with
+the app closed.
 
 Then your PC can be off. What must stay alive is the phone (ntfy instant delivery on, Air Relay
 running) within Bluetooth range of the Air.

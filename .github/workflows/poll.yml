@@ -1,16 +1,14 @@
 name: ticket-buzz
 
 # Runs the poller in the cloud so your PC does not need to stay on.
-# GitHub cron minimum interval is 5 minutes and runs can be delayed under load.
+# A Cloudflare Worker cron dispatches this workflow every 10 minutes; there is
+# deliberately no native schedule (see below). Runs can slip under load either way.
 
 on:
-  # Vestigial: this block is NOT what runs the poller. GitHub's own scheduler is
-  # unreliable for this repo (1 schedule-triggered run out of the last 100), so a
-  # Cloudflare Worker dispatches this workflow every 10 minutes instead - see
-  # cloudflare/README-dispatcher.md. Kept only as a slow fallback; if it ever
-  # fires while the dispatcher does, the concurrency group serializes them.
-  schedule:
-    - cron: "2,12,22,32,42,52 * * * *"
+  # No native schedule: GitHub's own scheduler fired 0 of the last 100 runs
+  # (checked 2026-12-11), so the schedule block was removed rather than kept as
+  # a fallback that never fires. A Cloudflare Worker dispatches this workflow
+  # every 10 minutes instead - see cloudflare/README-dispatcher.md.
   workflow_dispatch:
     inputs:
       seed:

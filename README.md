@@ -312,9 +312,10 @@ This keeps the PC in the loop: if it is off or asleep, nothing polls.
 
 So the PC does not need to stay on, this folder is also a ready-made GitHub repository:
 
-- `.github/workflows/poll.yml` - the vestigial GitHub fallback, 6 runs/hour
-  (`2,12,22,32,42,52 * * * *`), plus manual runs from the Actions tab. The Cloudflare cron in
-  `cloudflare/` is the real driver; this one only exists in case the external dispatcher dies.
+- `.github/workflows/poll.yml` - runs only when dispatched: by the Cloudflare cron in
+  `cloudflare/` every 10 minutes, or manually from the Actions tab. There is deliberately
+  no native GitHub `schedule:` cron - it fired 0 of the last 100 runs when checked on
+  2026-12-11, so it was removed instead of kept as a fallback that never fires.
 - `config.gh.json` - committed config with an **empty** topic on purpose.
 - `state/seen.json` - seen-item state. The workflow commits it back after a run that notified,
   so the same ticket is never alerted twice.
@@ -364,9 +365,9 @@ Caveats, honestly:
   HTTP error still fails the run. If one host keeps answering 429, lower the polling rate for
   it instead of ignoring the warning.
 - GitHub's scheduler may simply never fire for a given workflow (observed here: zero
-  `schedule` runs). If runs don't appear on their own, use the external dispatcher in
-  `cloudflare/README-dispatcher.md` — a Cloudflare cron that dispatches this workflow
-  every 10 minutes. Both paths now wait ~10 min for a tick, so the dispatcher's remaining
-  value is reliability, not speed: it fires when GitHub's own scheduler does not. The native
-  cron is left in place; double-firing is harmless
-  (concurrency group + seen-state dedupe).
+  `schedule` runs in the last 100, checked 2026-12-11, so the native cron was removed).
+  The external dispatcher in `cloudflare/README-dispatcher.md` — a Cloudflare cron that
+  dispatches this workflow every 10 minutes — is the only automatic driver; if dispatch
+  runs stop appearing in the Actions tab, the dispatcher itself is broken, not GitHub's
+  scheduler. (The workflow's concurrency group serializes runs and seen-state dedupe
+  still apply to manual runs overlapping a dispatch.)

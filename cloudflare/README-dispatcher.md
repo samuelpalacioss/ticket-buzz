@@ -68,8 +68,9 @@ Tests: `node --test cloudflare/worker.test.mjs` (no network, no deploy).
 ## Safety notes
 
 - The Worker's HTTP endpoint returns 404 — there is no unauthenticated trigger.
-- If GitHub's native schedule ever starts firing too, both paths are safe:
-  runs serialize through the workflow's `concurrency` group and the shared
-  seen-state means a ticket still only buzzes once.
+- GitHub's native schedule was removed from `poll.yml` on 2026-12-11 after firing
+  0 of the last 100 runs; this dispatcher is the only automatic driver. Manual runs
+  overlapping a dispatch are still safe: runs serialize through the workflow's
+  `concurrency` group and the shared seen-state means a ticket only buzzes once.
 - To stop everything: delete the cron trigger (or the Worker) in Cloudflare,
   and/or disable the workflow in GitHub.

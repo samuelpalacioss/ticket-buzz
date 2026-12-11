@@ -49,6 +49,11 @@ PRIORITIES = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5, "max": 5
 SILENT_PRIORITIES = {"min", "low"}
 
 URL_RE = re.compile(r"https?://[^\s<>\"')]+")
+# scheme, optional userinfo, host. The port, path, query and fragment are dropped.
+HOST_RE = re.compile(r"^https?://(?:[^/?#@]*@)?([^/?#:]+)", re.IGNORECASE)
+UNOFFICIAL_WARNING = (
+    "NOT OFFICIAL: this link is not on the official host list - open the source page instead"
+)
 
 
 class ConfigError(Exception):
@@ -162,6 +167,14 @@ def validate_config(cfg: dict[str, Any]) -> None:
         if kind == "regex" and not str(extract.get("pattern") or "").strip():
             raise ConfigError(f"{where}.extract.pattern is required for regex")
 
+    official_hosts = cfg.get("official_hosts")
+    if official_hosts is not None:
+        if not isinstance(official_hosts, list):
+            raise ConfigError("official_hosts must be an array of domains")
+        for index, entry in enumerate(official_hosts):
+            if not str(entry or "").strip():
+                raise ConfigError(f"official_hosts[{index}] must be a non-empty domain")
+
 
 # ---------------------------------------------------------------------------- fetch
 def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
@@ -183,12 +196,56 @@ def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
 
 
 # ------------------------------------------------------------------------- extract
-def first_url(text: str) -> str:
-    match = URL_RE.search(text)
-    return match.group(0) if match else ""
+def url_host(url: str) -> str:
+    """Host of an http(s) URL, lowercased, without userinfo or port."""
+    match = HOST_RE.match(url or "")
+    return (match.group(1) if match else "").lower().rstrip(".")
 
 
-def extract_items(text: str, source: dict[str, Any]) -> list[Item]:
+def host_is_official(host: str, official_hosts: list[str] | tuple[str, ...] = ()) -> bool:
+    """True when the host is an allowlisted domain or one of its subdomains.
+
+    Matching is dot-anchored, so "ticketmundo.com.ve" allows
+    "rawayana.ticketmundo.com.ve" but never "ticketmundo.com.ve.evil.example".
+    """
+    if not host:
+        return False
+    for entry in official_hosts or ():
+        allowed = str(entry).strip().lower().lstrip(".").rstrip(".")
+        if allowed and (host == allowed or host.endswith("." + allowed)):
+            return True
+    return False
+
+
+def choose_url(
+    text: str, official_hosts: list[str] | tuple[str, ...] = ()
+) -> tuple[str, str]:
+    """Pick the link to open and find any unlisted (resale/scam) link.
+
+    Returns (official_url, first_unlisted_url). An allowlisted link anywhere in
+    the text beats an earlier unlisted one, because pages routinely put a resale
+    banner above the official link. With no allowlist configured the first link
+    is treated as the one to open and nothing is flagged, so existing configs
+    behave exactly as before.
+    """
+    urls = [match.group(0) for match in URL_RE.finditer(text)]
+    if not urls:
+        return "", ""
+    if not official_hosts:
+        return urls[0], ""
+    official = ""
+    unlisted = ""
+    for url in urls:
+        if host_is_official(url_host(url), official_hosts):
+            official = official or url
+        elif not unlisted:
+            unlisted = url
+    return official, unlisted
+
+
+def extract_items(
+    text: str, source: dict[str, Any], official_hosts: list[str] | tuple[str, ...] = ()
+) -> list[Item]:
     spec = source["extract"]
     name = source["name"]
 
@@ -216,14 +273,21 @@ def extract_items(text: str, source: dict[str, Any]) -> list[Item]:
         # currently serves the identical body as the homepage, and the same
         # news seen via two sources must alert once, not twice.
         key = hashlib.sha1(snippet.encode("utf-8")).hexdigest()
-        url = first_url(snippet) or source["url"]
+        official_url, unlisted_url = choose_url(snippet, official_hosts)
+        # Never drop the alert: a silent miss on the day tickets drop is the
+        # failure this script exists to prevent. Flag the resale link instead,
+        # and keep the tap on an official page when one is present.
+        open_url = official_url or source["url"]
+        body = f"{snippet}\n{open_url}"
+        if unlisted_url:
+            body = f"{snippet}\n{open_url}\n{UNOFFICIAL_WARNING}"
         items.append(
             Item(
                 key=key,
                 source=name,
                 title=f"{name}: ticket alert",
-                body=f"{snippet}\n{url}",
-                url=url,
+                body=body,
+                url=open_url,
             )
         )
     return items
@@ -322,6 +386,7 @@ def run_once(
 ) -> RunResult:
     result = RunResult()
     ntfy = cfg["ntfy"]
+    official_hosts = tuple(cfg.get("official_hosts") or ())
 
     for source in cfg["sources"]:
         timeout = float(source.get("timeout_seconds", cfg.get("timeout_seconds", DEFAULT_TIMEOUT)))
@@ -336,7 +401,7 @@ def run_once(
             print(f"[warn] {exc}", file=sys.stderr)
             continue
 
-        for item in extract_items(text, source):
+        for item in extract_items(text, source, official_hosts):
             if state.seen(item.key):
                 continue
             if seed:

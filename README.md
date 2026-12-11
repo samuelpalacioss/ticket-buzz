@@ -152,7 +152,7 @@ strength:
 
 | Source | Watcher | Path to your wrist |
 | --- | --- | --- |
-| `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com/rawayana-tour`, `58-nation.com`, `ticketmundo.com.ve` | This poller, every minute via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
+| `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com/rawayana-tour`, Ticketmundo landing links on the homepage **and** the conciertos tab (+ a `hash` fallback there), `58-nation.com` | This poller, every minute via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
 | X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok only | Grok message -> Grok app push -> Air Relay "Grok app" keyword rule |
 
 ### Source health (verified 2026-12-11)
@@ -165,7 +165,7 @@ checked against the live pages, not assumed:
 | `rawayana.com` | yes | the reveal timer moves, or a Caracas tour row appears (match carries the row's ticket URL) | one live match today, already seen; pattern pinned by tests |
 | `seated api caracas` | yes | a tour event whose date and address both say Caracas | API reachable, event shape verified, 0 Caracas events today |
 | `dondeeselafter.com/rawayana-tour` | sentinel | the page's `data-artist-id` changes, which means the Seated URL above is stale | page is a 4.7 KB widget shell with the *same* tour id: no dates live there |
-| `ticketmundo.com.ve` | unproven | a page chunk carrying the band plus a link or date | band not listed yet; no event markup to verify a pattern against |
+| `ticketmundo.com.ve` | yes | a new `https://<slug>.ticketmundo.com.ve/` landing link on the homepage or the conciertos tab (`regex`), or the `rawayana.ticketmundo.com.ve` candidate landing going live (name `regex` canary) | every event is its own subdomain (Los Mesoneros appears **only** as its homepage href — its display name is not in the bytes at all); De La Rose proved landings can exist unlinked from every page, which the canary covers for the band's plain-name slug; `failures=1` naming `ticketmundo rawayana landing` is the expected steady state until that DNS exists |
 | `58-nation.com` | no | nothing: the page is a 1.5 KB placeholder | kept as a cheap canary, not as coverage |
 
 Two consequences worth remembering. A `0 matches` run from the last two rows is **expected**
@@ -173,6 +173,30 @@ and is not evidence that the poller is broken. And a source that matches a *cons
 is worse than no source: the match can never change, so it can never buzz — that is why
 `rawayana.com/tour` was dropped (identical body to the homepage) and why the tour page above
 watches its tour id instead of its static labels.
+
+Ticketmundo needs three sources because its listings disagree with each other. Los Mesoneros
+(a concert) is linked from the **homepage** but not the conciertos tab; Morat is on the
+conciertos tab; and **De La Rose** (`delarose.ticketmundo.com.ve`, a live event) is linked
+from no server-rendered page at all — not the homepage, not the tab, not the sitemap (static
+pages only), and the site search renders client-side. So each watched page is keyed on landing
+links (`https://<slug>.ticketmundo.com.ve/`), not names: display names are mostly absent from
+the bytes, and the match is itself the link to open. A new landing link on either page buzzes
+once. **No `hash` source works anywhere on Ticketmundo**: every page embeds a server-render
+clock (`\"$D2026-12-11T16:18:11.484Z\"`), so whole-body bytes churn on each rebuild (observed
+rebuilds ~12 minutes apart) and a hash would buzz on the clock, not on events. The De La Rose
+gap is half-closed by a **canary**: `ticketmundo rawayana landing` watches
+`https://rawayana.ticketmundo.com.ve/` directly, keyed on the band's name — guaranteed on the
+band's own landing, and a new match (an \"on sale\" line appearing) re-buzzes on the day it
+matters. Ticketmundo has no wildcard DNS, so that subdomain simply does not resolve today:
+the canary fails as a *named, expected* failure every run, and the day Ticketmundo creates
+the landing it serves the name and buzzes — possibly before any listing links it. Consequences
+for log health: steady state is `failures=1` naming `ticketmundo rawayana landing`; anything
+else in `failures` is a real problem. Caveat: plain artist-name slugs are the common case
+(`delarose`, `losmesoneros`, `carlosjelambi`) but not guaranteed (`moratenvenezuela`,
+`lasso2027`), so the Grok social path still matters, and on announcement day try the variant
+subdomains manually. The first run after deploying a new Ticketmundo source buzzes once to
+record the current page as the baseline — treat that buzz as the end-to-end proof, or tick
+`seed` on one manual run to swallow it.
 
 X and Instagram are deliberately **not** in `config.gh.json`: a cloud runner polling them hits
 login walls and bot blocks, so that path would fail silently. Grok already watches them logged-in.

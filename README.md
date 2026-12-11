@@ -55,7 +55,7 @@ Tests: `python -m unittest test_ticket_buzz -v` (16 tests, no network access nee
 | `sources[].interval_seconds` | Loop mode: how often to re-check this source |
 | `sources[].extract.type` | `regex` (one item per match) or `hash` (notify on any page change) |
 | `sources[].extract.pattern` | Regex. Put your signal words here: `tickets\|on sale\|presale` |
-| `official_hosts` | Optional allowlist of domains. A link on one of these — or on a subdomain, so `ticketmundo.com.ve` covers `rawayana.ticketmundo.com.ve` — wins the tap target; any other link in the same match is named in the body with a `NOT OFFICIAL` warning. Unset means pass the first link through, exactly as before. See *Official links vs resale* below |
+| `official_hosts` | Optional allowlist of bare domains. A link on one of these — or on a subdomain, so `ticketmundo.com.ve` covers `rawayana.ticketmundo.com.ve` — wins the tap target; every other link in the same match is named in the body on a `NOT OFFICIAL` line. Entries must be bare domains: a full URL, a port, a path, or a dotless entry like `com` is a config error. Unset means pass the first link through, exactly as before. See *Official links vs resale* below |
 
 **Prefer `regex` over `hash`.** `hash` fires on *any* byte change — timestamps, ad rotation,
 A/B markup — so it is noisy on real sites. Use it only for a page with no stable anchor.
@@ -217,11 +217,15 @@ alert** — a silent miss on the day tickets drop is the failure this whole scri
 prevent:
 
 - a link on an allowlisted host wins the tap, even when an unlisted one appears before it;
-- every unlisted link is written into the notification body with `NOT OFFICIAL`, so you see what
-  the page tried to sell you;
+- every unlisted link is named in the body on a `NOT OFFICIAL` line, so you see what the page
+  tried to sell you — the line lists the links themselves, never a bare "this link";
+- that line says what a tap does: *the tap opens the official link above*, or *the tap opens the
+  watched page, not this link* when the match holds no official link at all;
 - with no allowlisted link at all, the tap falls back to the watched page;
 - matching is dot-anchored: `ticketmundo.com.ve` allows `rawayana.ticketmundo.com.ve` but never
-  `ticketmundo.com.ve.example.net`, so a lookalike domain cannot pass itself off as official.
+  `ticketmundo.com.ve.example.net`, so a lookalike domain cannot pass itself off as official;
+- a malformed entry is a config error (exit 2), not a silent no-op — a full URL, a port, a path or
+  a dotless entry like `com` would otherwise mark every genuine link unofficial.
 
 The shipped list is `ticketmundo.com.ve`, `rawayana.com`, `58-nation.com` and `seated.com`.
 `dondeeselafter.com` is deliberately absent: it is a third-party aggregator, not an official

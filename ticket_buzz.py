@@ -51,9 +51,8 @@ SILENT_PRIORITIES = {"min", "low"}
 URL_RE = re.compile(r"https?://[^\s<>\"')]+")
 # scheme, optional userinfo, host. The port, path, query and fragment are dropped.
 HOST_RE = re.compile(r"^https?://(?:[^/?#@]*@)?([^/?#:]+)", re.IGNORECASE)
-UNOFFICIAL_WARNING = (
-    "NOT OFFICIAL: this link is not on the official host list - open the source page instead"
-)
+# Prefix kept stable so a keyword rule and a person can both spot it at a glance.
+NOT_OFFICIAL_PREFIX = "NOT OFFICIAL"
 
 
 class ConfigError(Exception):
@@ -169,11 +168,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
 
     official_hosts = cfg.get("official_hosts")
     if official_hosts is not None:
-        if not isinstance(official_hosts, list):
-            raise ConfigError("official_hosts must be an array of domains")
-        for index, entry in enumerate(official_hosts):
-            if not str(entry or "").strip():
-                raise ConfigError(f"official_hosts[{index}] must be a non-empty domain")
+        normalize_official_hosts(official_hosts)
 
 
 # ---------------------------------------------------------------------------- fetch
@@ -196,6 +191,36 @@ def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
 
 
 # ------------------------------------------------------------------------- extract
+def normalize_official_hosts(value: Any) -> tuple[str, ...]:
+    """Validate the allowlist into bare, lowercase domains.
+
+    An entry that can never match a parsed host is a config error, not a silent
+    no-op: a full URL or a typo would otherwise mark every genuine official link
+    as unofficial and quietly send every tap to the watched page.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError("official_hosts must be an array of domains")
+    hosts: list[str] = []
+    for entry in value:
+        host = str(entry or "").strip().lower().lstrip(".").rstrip(".")
+        if not host:
+            raise ConfigError("official_hosts entries must be non-empty domains")
+        if any(bad in host for bad in ("://", "/", "?", "#", "@", ":", " ")):
+            raise ConfigError(
+                f"official_hosts entry {entry!r} must be a bare domain, "
+                "with no scheme, port or path"
+            )
+        if "." not in host:
+            raise ConfigError(
+                f"official_hosts entry {entry!r} needs a dot, so it cannot allow "
+                "every host under a top-level domain"
+            )
+        hosts.append(host)
+    return tuple(hosts)
+
+
 def url_host(url: str) -> str:
     """Host of an http(s) URL, lowercased, without userinfo or port."""
     match = HOST_RE.match(url or "")
@@ -219,28 +244,43 @@ def host_is_official(host: str, official_hosts: list[str] | tuple[str, ...] = ()
 
 def choose_url(
     text: str, official_hosts: list[str] | tuple[str, ...] = ()
-) -> tuple[str, str]:
-    """Pick the link to open and find any unlisted (resale/scam) link.
+) -> tuple[str, list[str]]:
+    """Pick the link to open and collect every unlisted (resale/scam) link.
 
-    Returns (official_url, first_unlisted_url). An allowlisted link anywhere in
-    the text beats an earlier unlisted one, because pages routinely put a resale
+    Returns (official_url, unlisted_urls). An allowlisted link anywhere in the
+    text beats an earlier unlisted one, because pages routinely put a resale
     banner above the official link. With no allowlist configured the first link
     is treated as the one to open and nothing is flagged, so existing configs
     behave exactly as before.
     """
     urls = [match.group(0) for match in URL_RE.finditer(text)]
     if not urls:
-        return "", ""
+        return "", []
     if not official_hosts:
-        return urls[0], ""
+        return urls[0], []
     official = ""
-    unlisted = ""
+    unlisted: list[str] = []
     for url in urls:
         if host_is_official(url_host(url), official_hosts):
             official = official or url
-        elif not unlisted:
-            unlisted = url
+        elif url not in unlisted:
+            unlisted.append(url)
     return official, unlisted
+
+
+def unofficial_warning(unlisted_urls: list[str], official_url: str) -> str:
+    """Name the untrusted links and say what a tap actually does.
+
+    Naming the links matters: when the tap target is a separate official link, a
+    bare "this link" reads as if it were accusing that good link instead.
+    """
+    named = ", ".join(unlisted_urls)
+    action = (
+        "the tap opens the official link above"
+        if official_url
+        else "the tap opens the watched page, not this link"
+    )
+    return f"{NOT_OFFICIAL_PREFIX}: {named} is not on the official host list - {action}"
 
 
 def extract_items(
@@ -273,14 +313,14 @@ def extract_items(
         # currently serves the identical body as the homepage, and the same
         # news seen via two sources must alert once, not twice.
         key = hashlib.sha1(snippet.encode("utf-8")).hexdigest()
-        official_url, unlisted_url = choose_url(snippet, official_hosts)
+        official_url, unlisted_urls = choose_url(snippet, official_hosts)
         # Never drop the alert: a silent miss on the day tickets drop is the
-        # failure this script exists to prevent. Flag the resale link instead,
+        # failure this script exists to prevent. Flag the resale links instead,
         # and keep the tap on an official page when one is present.
         open_url = official_url or source["url"]
         body = f"{snippet}\n{open_url}"
-        if unlisted_url:
-            body = f"{snippet}\n{open_url}\n{UNOFFICIAL_WARNING}"
+        if unlisted_urls:
+            body = f"{snippet}\n{open_url}\n{unofficial_warning(unlisted_urls, official_url)}"
         items.append(
             Item(
                 key=key,
@@ -386,7 +426,10 @@ def run_once(
 ) -> RunResult:
     result = RunResult()
     ntfy = cfg["ntfy"]
-    official_hosts = tuple(cfg.get("official_hosts") or ())
+    # Validate here too: run_once is the public entry point for callers that skip
+    # load_config, and a bad allowlist must fail instead of silently flagging
+    # every genuine link as unofficial.
+    official_hosts = normalize_official_hosts(cfg.get("official_hosts"))
 
     for source in cfg["sources"]:
         timeout = float(source.get("timeout_seconds", cfg.get("timeout_seconds", DEFAULT_TIMEOUT)))

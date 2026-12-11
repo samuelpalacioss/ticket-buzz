@@ -218,6 +218,11 @@ class OfficialLinkTrust(ServerCase):
             "TICKETS https://reventa-caracas.example/t/9 then https://rawayana.ticketmundo.com.ve/",
         ),
         "/lookalike": (200, "TICKETS ON SALE https://ticketmundo.com.ve.evil.example/t/9"),
+        "/many": (
+            200,
+            "TICKETS https://reventa-a.example/1 https://rawayana.ticketmundo.com.ve/ "
+            "https://reventa-b.example/2",
+        ),
         "/tix-test": (200, "ok"),
     }
 
@@ -249,12 +254,27 @@ class OfficialLinkTrust(ServerCase):
         body = post["body"].decode()
         self.assertIn("NOT OFFICIAL", body)
         self.assertIn("https://reventa-caracas.example/t/9", body)
+        self.assertIn("the tap opens the watched page", body)
         self.assertEqual(post["headers"].get("click"), f"{self.base}/resale")
 
     def test_an_official_link_wins_even_when_a_resale_link_comes_first(self):
         post = self.page("mixed")
+        body = post["body"].decode()
         self.assertEqual(post["headers"].get("click"), "https://rawayana.ticketmundo.com.ve/")
-        self.assertIn("NOT OFFICIAL", post["body"].decode())
+        # The warning must name the unlisted link and say what the tap does, not
+        # follow the official URL and read as if it were accusing it.
+        warning = body.splitlines()[-1]
+        self.assertTrue(warning.startswith("NOT OFFICIAL"), warning)
+        self.assertIn("https://reventa-caracas.example/t/9", warning)
+        self.assertIn("the tap opens the official link above", warning)
+        self.assertNotIn("watched page", warning)
+
+    def test_every_unlisted_link_is_named_in_the_warning(self):
+        post = self.page("many")
+        warning = post["body"].decode().splitlines()[-1]
+        self.assertIn("https://reventa-a.example/1", warning)
+        self.assertIn("https://reventa-b.example/2", warning)
+        self.assertEqual(post["headers"].get("click"), "https://rawayana.ticketmundo.com.ve/")
 
     def test_a_lookalike_host_is_not_official(self):
         post = self.page("lookalike")
@@ -265,6 +285,42 @@ class OfficialLinkTrust(ServerCase):
         post = self.page("resale", official_hosts=None)
         self.assertEqual(post["headers"].get("click"), "https://reventa-caracas.example/t/9")
         self.assertNotIn("NOT OFFICIAL", post["body"].decode())
+
+
+class OfficialHostsValidation(unittest.TestCase):
+    """A config that cannot match a host must fail loudly, not silently flag everything."""
+
+    def config(self, official_hosts):
+        return {
+            "ntfy": {"server": "https://ntfy.sh", "topic": "t", "priority": "urgent"},
+            "state_file": "unused.json",
+            "official_hosts": official_hosts,
+            "sources": [
+                {"name": "s", "url": "https://example.com", "extract": {"type": "hash"}}
+            ],
+        }
+
+    def test_a_full_url_is_a_config_error(self):
+        with self.assertRaises(tb.ConfigError):
+            tb.validate_config(self.config(["https://ticketmundo.com.ve/"]))
+
+    def test_a_bare_top_level_domain_is_a_config_error(self):
+        with self.assertRaises(tb.ConfigError):
+            tb.validate_config(self.config(["com"]))
+
+    def test_a_host_with_a_port_or_path_is_a_config_error(self):
+        for bad in ("ticketmundo.com.ve:443", "ticketmundo.com.ve/events"):
+            with self.subTest(entry=bad):
+                with self.assertRaises(tb.ConfigError):
+                    tb.validate_config(self.config([bad]))
+
+    def test_a_dotted_domain_is_accepted(self):
+        tb.validate_config(self.config(["rawayana.com", "TicketMundo.com.ve"]))
+
+    def test_run_once_rejects_a_string_allowlist_before_touching_any_source(self):
+        cfg = self.config("ticketmundo.com.ve")
+        with self.assertRaises(tb.ConfigError):
+            tb.run_once(cfg, tb.State(Path(tempfile.mkdtemp()) / "seen.json"))
 
 
 class FailureHandling(ServerCase):

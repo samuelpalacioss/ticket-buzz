@@ -244,13 +244,20 @@ read a price table, because Ticketmundo renders zone and fee data client-side.
 
 The routine, hourly at :01 from 07:01 to 23:01 Caracas time:
 
-> Watch for Rawayana's 2027 Venezuela shows, expected in Caracas in early April 2027.
+> Watch for Rawayana's 2027 Venezuela shows, expected in Caracas in early April 2027. Ignore
+> other artists and non-Venezuela dates unless they confirm Caracas.
 > Check 58 Nation first — Instagram @58nation and 58-nation.com — then Rawayana's X
-> (@Rawayana), Instagram (@rawayana) and rawayana.com/tour, then Ticketmundo. Only official
-> posts count. Stay quiet unless something important comes out: the date or venue, when sales
-> start, or tickets going on sale. When tickets go on sale, send every Caracas zone with base
-> price, service fees and total per ticket, plus the official buy link, and flag any scam or
-> resale link you see. Never buy, log in, join a queue or contact anyone.
+> (@Rawayana), Instagram (@rawayana) and rawayana.com/tour, then Ticketmundo. A website poller
+> also checks those pages every 10 minutes for new links; check them anyway for meaning and
+> prices. A duplicate alert is fine, a missed announcement is not. Only official posts count.
+> Stay quiet unless something important comes out: the date or venue, when sales start, or
+> tickets going on sale. Start every alert message with the word TICKETS — that word is what
+> buzzes my wrist.
+> When tickets go on sale, send every Caracas zone with base price, service fees and total per
+> ticket, plus the official buy link. If prices are not published yet, say so; never guess. Flag
+> any link that is not on an official domain (ticketmundo.com.ve, rawayana.com, 58-nation.com)
+> as NOT OFFICIAL and do not present it as the buy link. Never buy, log in, join a queue or
+> contact anyone.
 
 Why that order:
 

@@ -559,5 +559,67 @@ class SeatedApiPattern(ServerCase):
         self.assertEqual(self.posts(), [], "a Panama-only payload must not buzz")
 
 
+class DondeEsElAfterTourSentinel(ServerCase):
+    """`/rawayana-tour` is a Webflow shell around the Seated widget.
+
+    The whole page is 4.7 KB: a nav, a widget div and CSS. Its only real datum:
+
+        data-artist-id="fae0a0dd-1167-44d2-95e9-3570e7446f52"
+
+    which is the same tour the `seated api caracas` source polls directly. The
+    page carries no dates (the widget fetches them), so keyword matches there are
+    static labels that can never change. What is worth watching is the tour id:
+    if it moves, the seated source's URL is stale and would watch a dead tour.
+    """
+
+    TOUR_ID = "fae0a0dd-1167-44d2-95e9-3570e7446f52"
+    page_body = ""
+    routes = {
+        "/tour": (200, lambda captured: DondeEsElAfterTourSentinel.page_body),
+        "/tix-test": (200, "ok"),
+    }
+
+    def after_sources(self):
+        shipped = json.loads(
+            (Path(__file__).resolve().parent / "config.gh.json").read_text(encoding="utf-8")
+        )
+        return [s for s in shipped["sources"] if "dondeeselafter" in s["name"]]
+
+    def test_ships_the_tour_page_not_the_album_page(self):
+        found = self.after_sources()
+
+        self.assertEqual(len(found), 1, "the album page is replaced, not kept alongside")
+        self.assertTrue(
+            found[0]["url"].endswith("/rawayana-tour"),
+            f"must watch the tour page, got {found[0]['url']}",
+        )
+
+    def test_a_moved_tour_id_alerts(self):
+        cfg = self.config(
+            sources=[dict(self.after_sources()[0], url=f"{self.base}/tour")]
+        )
+        type(self).page_body = f'<div data-artist-id="{self.TOUR_ID}"></div>'
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+        self.assertEqual(self.posts(), [])
+
+        moved = "11111111-2222-3333-4444-555555555555"
+        type(self).page_body = f'<div data-artist-id="{moved}"></div>'
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(len(self.posts()), 1, "a moved tour id means the seated URL needs updating")
+        self.assertIn(moved, self.posts()[0]["body"].decode())
+
+    def test_an_unchanged_tour_page_is_silent(self):
+        cfg = self.config(
+            sources=[dict(self.after_sources()[0], url=f"{self.base}/tour")]
+        )
+        type(self).page_body = f'<div data-artist-id="{self.TOUR_ID}"></div>'
+        tb.run_once(cfg, tb.State(self.state_path), seed=True)
+
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(self.posts(), [], "a static shell must never buzz on its labels")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

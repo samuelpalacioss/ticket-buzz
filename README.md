@@ -130,8 +130,27 @@ strength:
 
 | Source | Watcher | Path to your wrist |
 | --- | --- | --- |
-| `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com`, `58-nation.com`, `ticketmundo.com.ve` | This poller, every minute via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
+| `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com/rawayana-tour`, `58-nation.com`, `ticketmundo.com.ve` | This poller, every minute via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
 | X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok only | Grok message -> Grok app push -> Air Relay "Grok app" keyword rule |
+
+### Source health (verified 2026-12-11)
+
+Silence is only meaningful if you know which sources *can* speak. Everything below was
+checked against the live pages, not assumed:
+
+| Source | Can it fire today? | What fires it | Evidence |
+| --- | --- | --- | --- |
+| `rawayana.com` | yes | the reveal timer moves, or a Caracas tour row appears (match carries the row's ticket URL) | one live match today, already seen; pattern pinned by tests |
+| `seated api caracas` | yes | a tour event whose date and address both say Caracas | API reachable, event shape verified, 0 Caracas events today |
+| `dondeeselafter.com/rawayana-tour` | sentinel | the page's `data-artist-id` changes, which means the Seated URL above is stale | page is a 4.7 KB widget shell with the *same* tour id: no dates live there |
+| `ticketmundo.com.ve` | unproven | a page chunk carrying the band plus a link or date | band not listed yet; no event markup to verify a pattern against |
+| `58-nation.com` | no | nothing: the page is a 1.5 KB placeholder | kept as a cheap canary, not as coverage |
+
+Two consequences worth remembering. A `0 matches` run from the last two rows is **expected**
+and is not evidence that the poller is broken. And a source that matches a *constant* string
+is worse than no source: the match can never change, so it can never buzz — that is why
+`rawayana.com/tour` was dropped (identical body to the homepage) and why the tour page above
+watches its tour id instead of its static labels.
 
 X and Instagram are deliberately **not** in `config.gh.json`: a cloud runner polling them hits
 login walls and bot blocks, so that path would fail silently. Grok already watches them logged-in.

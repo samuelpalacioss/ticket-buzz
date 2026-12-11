@@ -29,12 +29,12 @@
       }
     },
     {
-      "name": "dondeeselafter",
-      "url": "https://www.dondeeselafter.com",
+      "name": "dondeeselafter tour",
+      "url": "https://www.dondeeselafter.com/rawayana-tour",
       "timeout_seconds": 15,
       "extract": {
         "type": "regex",
-        "pattern": "(caracas|entradas|\\bboletos\\b|reveal_at)[^<\\n]{0,240}",
+        "pattern": "data-artist-id=\"[^\"]+\"",
         "ignore_case": true
       }
     },

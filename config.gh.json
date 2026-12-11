@@ -24,7 +24,7 @@
       "timeout_seconds": 15,
       "extract": {
         "type": "regex",
-        "pattern": "caracas.{0,400}",
+        "pattern": "\"ends-at-date-local\":\"[^\"]+\"[^\\n]{0,600}?\"formatted-address\":\"[^\"]*caracas[^\"]*\"",
         "ignore_case": true
       }
     },

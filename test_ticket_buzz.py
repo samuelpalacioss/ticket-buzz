@@ -503,5 +503,61 @@ class ShippedRawayanaPatterns(ServerCase):
         self.assertIn("2026-12-12T10:00:00-05:00", self.snippets()[0])
 
 
+class SeatedApiPattern(ServerCase):
+    """The Seated tour API is JSON, not HTML.
+
+    Real shape (observed live), one object per event inside "included":
+
+        "ends-at-date-local":"2026-12-12",...,"formatted-address":"San Jose, ..."
+
+    The date field precedes the address, so a pattern that starts at the city
+    captures everything after it but never the date. Keying on the event date
+    plus the Caracas address gives a match that carries a date, not a fragment.
+    """
+
+    SRC = "https://cdn.seated.com/api/tour/fae0a0dd-1167-44d2-95e9-3570e7446f52?include=tour-events"
+    PANAMA = (
+        '{"attributes":{"ends-at-date-local":"2026-12-10","ends-at-short":"Dec 10, 2026",'
+        '"exchange-listing-url":null,"formatted-address":"Panama, PA","is-sold-out":false},'
+        '"type":"tour-events"}'
+    )
+    CARACAS = (
+        '{"attributes":{"ends-at-date-local":"2026-12-19","ends-at-short":"Dec 19, 2026",'
+        '"exchange-listing-url":"https://ex.com/t/caracas","formatted-address":"Caracas, VE",'
+        '"is-sold-out":false},"type":"tour-events"}'
+    )
+
+    api_body = ""
+    routes = {
+        "/api": (200, lambda captured: SeatedApiPattern.api_body),
+        "/tix-test": (200, "ok"),
+    }
+
+    def seated_config(self, body):
+        type(self).api_body = body
+        shipped = json.loads(
+            (Path(__file__).resolve().parent / "config.gh.json").read_text(encoding="utf-8")
+        )
+        seated = [s for s in shipped["sources"] if "seated" in s["name"]][0]
+        return self.config(sources=[dict(seated, url=f"{self.base}/api")])
+
+    def test_a_caracas_event_carries_its_date(self):
+        cfg = self.seated_config('{"included":[' + self.PANAMA + "," + self.CARACAS + "]}")
+
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        snippets = [c["body"].decode().splitlines()[0] for c in self.posts()]
+        self.assertEqual(len(snippets), 1, "only the Caracas event is news here")
+        self.assertRegex(snippets[0], r"\d{4}-\d{2}-\d{2}", "the match must carry the event date")
+        self.assertIn("Caracas", snippets[0])
+
+    def test_a_panama_only_payload_is_silent(self):
+        cfg = self.seated_config('{"included":[' + self.PANAMA + ']}')
+
+        tb.run_once(cfg, tb.State(self.state_path))
+
+        self.assertEqual(self.posts(), [], "a Panama-only payload must not buzz")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

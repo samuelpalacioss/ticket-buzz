@@ -22,8 +22,11 @@ are unmetered, so the only cost of the tighter cadence is a busier Actions tab.
    Worker → name it `ticket-buzz-dispatcher` → Deploy (the hello-world).
    Then **Edit code**, delete the starter, paste all of `worker.js`, Deploy.
 
-3. **Add the secret:** Worker → Settings → Variables and Secrets →
+3. **Add the secrets:** Worker → Settings → Variables and Secrets →
    Add secret: name `GH_TOKEN`, value = the token from step 1.
+   Add a second secret: name `NTFY_TOPIC`, value = the same ntfy topic your
+   phone subscribes to. It is only used to alert you when a dispatch fails;
+   without it the Worker stays log-only.
 
 4. **Add the cron trigger:** Worker → Settings → Triggers → Cron Triggers →
    Add cron expression `* * * * *` (every minute). Save.
@@ -44,6 +47,19 @@ Dispatch latency measured on this repo: the cron minute → run created is
 of all sources takes ~1.2 s. So a notification is ~35 s after the cron tick.
 Runs cannot overlap: the workflow's `concurrency` group serializes them and
 one run takes ~12 s.
+
+## When it breaks
+
+A dead dispatcher is invisible: no run means no log and no notification, which
+looks exactly like "no tickets today". So a failed dispatch publishes one ntfy
+message to `NTFY_TOPIC` — `ticket-buzz dispatcher FAILED` with the real status
+and GitHub body (401 = expired token, 404/422 = renamed workflow).
+
+It is throttled to the `:00` minute of each hour, so a sustained breakage sends
+at most 24 messages/day instead of 1440 and cannot burn ntfy's 250/day
+alowance, which would silence the ticket alerts too. Nothing is sent on success.
+
+Tests: `node --test cloudflare/worker.test.mjs` (no network, no deploy).
 
 ## Safety notes
 

@@ -10,7 +10,8 @@ preview_urls = false
 [observability]
 enabled = true
 
-# Every minute, not every 10: the cron wait dominates total alert latency.
-# Free tier: 1440 scheduled invocations/day, each ONE authenticated fetch.
+# Every 10 minutes: the user asked for 10-minute checks instead of per-minute to cut
+# dispatch volume 10x. Accepted cost: up to ~10 min of tick wait before a change is seen.
+# Free tier: 144 scheduled invocations/day, each ONE authenticated fetch.
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/10 * * * *"]

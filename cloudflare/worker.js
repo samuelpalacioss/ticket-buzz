@@ -1,7 +1,7 @@
 // ticket-buzz dispatcher: Cloudflare cron -> GitHub workflow_dispatch.
 // Exists because GitHub's own scheduler never fired a run for this workflow.
 // The actual polling code still runs in GitHub Actions; this only presses
-// the "Run workflow" button every minute. No polling logic lives here.
+// the "Run workflow" button every 10 minutes. No polling logic lives here.
 
 // NOTE: must match the workflow file path exactly. Renaming the workflow
 // (ticket-buzz.yml -> poll.yml) without updating this URL yields GitHub's
@@ -14,8 +14,10 @@ const DISPATCH_URL =
 // dispatch alerts the phone with the real error instead of only the dashboard.
 //
 // Throttle: only the :00 tick of each hour may alert. A persistent breakage
-// (expired token) would otherwise send ~1440 alerts/day and burn ntfy's
-// 250-messages/day allowance, which would silence the ticket alerts too.
+// (expired token) would otherwise send ~144 alerts/day (one per */10 tick) and
+// spend most of ntfy's 250-messages/day allowance, which would silence the
+// ticket alerts too. :00 still comes around hourly under a */10 cron, so this
+// stays at most 24 alerts/day.
 const ALERT_MINUTE = 0;
 
 async function alertFailure(env, event, message) {

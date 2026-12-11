@@ -153,7 +153,7 @@ strength:
 
 | Source | Watcher | Path to your wrist |
 | --- | --- | --- |
-| `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com/rawayana-tour`, Ticketmundo landing links on the homepage **and** the conciertos tab (+ a `hash` fallback there), `58-nation.com` | This poller, every minute via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
+| `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com/rawayana-tour`, Ticketmundo landing links on the homepage **and** the conciertos tab (+ a `hash` fallback there), `58-nation.com` | This poller, every 10 minutes via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
 | X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok (the socials no cloud runner can reach logged in) | Grok message -> Grok app push -> Air Relay "Grok app" keyword rule |
 
 The two watchers overlap on purpose: Grok also reads `58-nation.com` and Ticketmundo, because an
@@ -238,7 +238,7 @@ source.
 ### The Grok routine: the narrator, not the tripwire
 
 Two watchers cover the band and they are not interchangeable. This poller is the tripwire —
-cheap, every minute, link-only, and blind to meaning. Grok is the narrator: it reads official
+cheap, every 10 minutes, link-only, and blind to meaning. Grok is the narrator: it reads official
 posts logged in, so it can say what a post *means*, and it is the only one of the two that can
 read a price table, because Ticketmundo renders zone and fee data client-side.
 
@@ -283,7 +283,10 @@ In GitHub Actions: tick `seed` on the first manual run.
 
 ### Latency, honestly
 
-Websites: ~1 min (Cloudflare cron dispatcher) + seconds to your wrist. Social: the Grok routine
+Websites: up to ~10 min of cron-tick wait (Cloudflare dispatcher, `*/10`) + the ~35 s of
+dispatch, runner setup and poll measured in `cloudflare/README-dispatcher.md` + seconds to your
+wrist, so roughly 11 min worst case. That is the accepted trade for 10x fewer dispatches than a
+per-minute cron. Social: the Grok routine
 runs hourly between 07:01 and 23:01 Caracas, so worst case is ~60 min inside that window and
 nothing at all overnight. If the drop is announced on Instagram first, Grok is the bottleneck,
 not the band — tightening that schedule (if your Grok plan allows) is worth more than anything
@@ -339,8 +342,9 @@ running) within Bluetooth range of the Air.
 Caveats, honestly:
 
 - The committed cron is every 10 minutes, and scheduled runs can slip by several minutes under
-  load. Your alert latency through this path is ~10 min + a few seconds, instead of ~1 min via
-  the Cloudflare dispatcher. Still far better than a cloud agent polling a page every ~15 min.
+  load. Your alert latency through this path is ~10 min + a few seconds — the same as the
+  Cloudflare dispatcher, which is on a 10-minute cron too. Still far better than a cloud agent
+  polling a page every ~15 min.
 - The bot commits to `main`, so that branch must accept pushes from the workflow token
   (leave it unprotected).
 - If alerts ever stop for weeks, check the Actions tab: GitHub can pause scheduled workflows
@@ -355,5 +359,7 @@ Caveats, honestly:
 - GitHub's scheduler may simply never fire for a given workflow (observed here: zero
   `schedule` runs). If runs don't appear on their own, use the external dispatcher in
   `cloudflare/README-dispatcher.md` — a Cloudflare cron that dispatches this workflow
-  every minute. The native cron is left in place; double-firing is harmless
+  every 10 minutes. Both paths now wait ~10 min for a tick, so the dispatcher's remaining
+  value is reliability, not speed: it fires when GitHub's own scheduler does not. The native
+  cron is left in place; double-firing is harmless
   (concurrency group + seen-state dedupe).

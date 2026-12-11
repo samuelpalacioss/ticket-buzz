@@ -3,10 +3,12 @@
 Why: GitHub's own `schedule:` trigger produced **zero runs** for this workflow
 (active, correct YAML, manual dispatches work — the scheduler simply never fired).
 This tiny Cloudflare Worker presses the same "Run workflow" button every
-minute instead. Polling still happens in GitHub Actions; the Worker only
+10 minutes instead. Polling still happens in GitHub Actions; the Worker only
 sends one authenticated API call. Free tier is far more than enough
-(1440 calls/day vs a 100k/day limit). On a public repository Actions minutes
-are unmetered, so the only cost of the tighter cadence is a busier Actions tab.
+(144 calls/day vs a 100k/day limit). On a public repository Actions minutes
+are unmetered, so money is not the cost: the price of the 10-minute cadence is
+up to ~10 min of tick wait before a website change is seen, which is the
+explicitly chosen trade for 10x fewer dispatches than a per-minute cron.
 
 ## One-time setup (needs your GitHub + Cloudflare accounts)
 
@@ -29,7 +31,7 @@ are unmetered, so the only cost of the tighter cadence is a busier Actions tab.
    without it the Worker stays log-only.
 
 4. **Add the cron trigger:** Worker → Settings → Triggers → Cron Triggers →
-   Add cron expression `* * * * *` (every minute). Save.
+   Add cron expression `*/10 * * * *` (every 10 minutes). Save.
 
    (Deploying with `npx wrangler deploy` from this folder instead does
    steps 2+4 automatically via `wrangler.toml`; step 3 becomes
@@ -37,16 +39,18 @@ are unmetered, so the only cost of the tighter cadence is a busier Actions tab.
 
 ## Verify
 
-Within a minute or two of enabling the cron, a new run appears in the repo's
-Actions tab (Event: *workflow_dispatch*, actor: `samuelpalacioss`).
+Within ~10 minutes of enabling the cron (the next `*/10` tick — :00, :10, :20 …),
+a new run appears in the repo's Actions tab (Event: *workflow_dispatch*,
+actor: `samuelpalacioss`).
 Worker logs (Workers → ticket-buzz-dispatcher → Logs) show
 `ticket-buzz workflow dispatched` or the GitHub error if the token broke.
 
-Dispatch latency measured on this repo: the cron minute → run created is
+Dispatch latency measured on this repo: the cron tick → run created is
 ~25 s, the workflow itself adds ~8 s before the poll step starts, and the poll
-of all sources takes ~1.2 s. So a notification is ~35 s after the cron tick.
-Runs cannot overlap: the workflow's `concurrency` group serializes them and
-one run takes ~12 s.
+of all sources takes ~1.2 s. So a notification is ~35 s after the cron tick —
+but the tick itself can be up to 10 min after the page changed, so worst case
+is roughly 11 min end to end. Runs cannot overlap: the workflow's
+`concurrency` group serializes them and one run takes ~12 s.
 
 ## When it breaks
 
@@ -56,8 +60,8 @@ message to `NTFY_TOPIC` — `ticket-buzz dispatcher FAILED` with the real status
 and GitHub body (401 = expired token, 404/422 = renamed workflow).
 
 It is throttled to the `:00` minute of each hour, so a sustained breakage sends
-at most 24 messages/day instead of 1440 and cannot burn ntfy's 250/day
-alowance, which would silence the ticket alerts too. Nothing is sent on success.
+at most 24 messages/day instead of 144 and cannot spend most of ntfy's 250/day
+allowance, which would silence the ticket alerts too. Nothing is sent on success.
 
 Tests: `node --test cloudflare/worker.test.mjs` (no network, no deploy).
 

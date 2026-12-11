@@ -59,7 +59,7 @@ test("an expired token alerts the phone with the status and still fails the run"
   assert.match(alert.init.body, /Bad credentials/);
 });
 
-test("a sustained breakage alerts once an hour, not once a minute", async () => {
+test("a sustained breakage alerts once an hour, not once per tick", async () => {
   const calls = stubFetch((url) =>
     isDispatch(url) ? new Response("nope", { status: 500 }) : new Response("ok", { status: 200 }),
   );

@@ -108,3 +108,166 @@ test("only GET is accepted", async () => {
   assert.equal(res.status, 404);
   assert.equal(calls.length, 0);
 });
+
+// --- heartbeat + watchdog -------------------------------------------------
+
+const STATE_KEY = "grok-heartbeat";
+const okReply = () => new Response("{}", { status: 200 });
+
+function fakeKV(initial = {}) {
+  const store = new Map(Object.entries(initial));
+  return {
+    store,
+    async get(key, type) {
+      const raw = store.get(key);
+      if (raw === undefined) return null;
+      return type === "json" ? JSON.parse(raw) : raw;
+    },
+    async put(key, value) {
+      store.set(key, value);
+    },
+  };
+}
+
+// Epoch ms for a wall-clock time in Caracas (UTC-4, no DST).
+function caracas(hour, minute = 0, day = 15) {
+  return Date.UTC(2025, 0, day, hour + 4, minute);
+}
+
+function watchdogEnv(kv) {
+  return env({ GROK_WATCHDOG: "on", GROK_STATE: kv });
+}
+
+function stateOf(kv) {
+  return JSON.parse(kv.store.get(STATE_KEY));
+}
+
+function seeded(state) {
+  return fakeKV({ [STATE_KEY]: JSON.stringify(state) });
+}
+
+async function tick(when, overrides, reply = okReply) {
+  const calls = stubFetch(reply);
+  await worker.scheduled({ scheduledTime: when, cron: "31 * * * *" }, overrides);
+  return calls;
+}
+
+function heartbeatRequest({ key = "test-relay-key" } = {}) {
+  return new Request(`https://relay.example/grok-heartbeat?k=${encodeURIComponent(key)}`);
+}
+
+test("a heartbeat is silent, answers 200, and resets the stored state", async () => {
+  const calls = stubFetch(okReply);
+  const kv = fakeKV();
+
+  assert.equal((await worker.fetch(heartbeatRequest(), env({ GROK_STATE: kv }))).status, 200);
+  assert.equal(calls.length, 0); // silent: no Telegram message
+  const state = stateOf(kv);
+  assert.equal(typeof state.lastOk, "number");
+  assert.equal(state.misses, 0);
+  assert.equal(state.alerted, false);
+
+  // Watchdog not opted in yet: still 200 so the Grok prompt stays valid.
+  assert.equal((await worker.fetch(heartbeatRequest(), env())).status, 200);
+  assert.equal(calls.length, 0);
+});
+
+test("a heartbeat with the wrong key is a 404 and stores nothing", async () => {
+  const calls = stubFetch(okReply);
+  const kv = fakeKV();
+
+  const res = await worker.fetch(heartbeatRequest({ key: "wrong-key" }), env({ GROK_STATE: kv }));
+
+  assert.equal(res.status, 404);
+  assert.equal(calls.length, 0);
+  assert.equal(kv.store.size, 0);
+});
+
+test("the first watchdog run on a cold state seeds a baseline and sends nothing", async () => {
+  const kv = fakeKV();
+
+  const calls = await tick(caracas(8, 31), watchdogEnv(kv));
+
+  assert.equal(calls.length, 0); // no false startup alert
+  assert.equal(stateOf(kv).misses, 0);
+  assert.equal(stateOf(kv).alerted, false);
+});
+
+test("one missed check stays silent, two in a row alert once per outage", async () => {
+  const kv = seeded({ lastOk: caracas(6, 3), lastSlot: caracas(7, 1), misses: 0, alerted: false });
+  const watch = watchdogEnv(kv);
+
+  assert.equal((await tick(caracas(8, 31), watch)).length, 0);
+  assert.equal(stateOf(kv).misses, 1);
+
+  const alert = await tick(caracas(9, 31), watch);
+  assert.equal(alert.length, 1);
+  const body = JSON.parse(alert[0].init.body);
+  assert.equal(body.chat_id, "42424242");
+  assert.match(body.text, /^TICKETS Grok watchdog: 2 missed hourly heartbeats/);
+  assert.equal(stateOf(kv).alerted, true);
+
+  assert.equal((await tick(caracas(10, 31), watch)).length, 0); // same outage: no repeat
+  assert.equal(stateOf(kv).misses, 3);
+});
+
+test("a heartbeat clears the outage so the next single miss stays silent", async () => {
+  const kv = seeded({ lastOk: caracas(6, 3), lastSlot: caracas(9, 1), misses: 2, alerted: true });
+  const watch = watchdogEnv(kv);
+  const realNow = Date.now;
+
+  try {
+    Date.now = () => caracas(9, 40);
+    assert.equal((await worker.fetch(heartbeatRequest(), watch)).status, 200);
+    assert.equal(stateOf(kv).alerted, false);
+  } finally {
+    Date.now = realNow;
+  }
+
+  assert.equal((await tick(caracas(11, 31), watch)).length, 0);
+  assert.equal(stateOf(kv).misses, 1);
+});
+
+test("outside the 07:01-23:01 Caracas schedule nothing is sent and state is frozen", async () => {
+  const night = JSON.stringify({ lastOk: caracas(23, 3), lastSlot: caracas(23, 1), misses: 0, alerted: false });
+  const kv = fakeKV({ [STATE_KEY]: night });
+
+  assert.equal((await tick(caracas(3, 31), watchdogEnv(kv))).length, 0); // no checks are scheduled at night
+  assert.equal(kv.store.get(STATE_KEY), night);
+
+  // A schedule gap must not turn one missed check into two.
+  const gap = seeded({ lastOk: caracas(23, 3, 15), lastSlot: caracas(23, 1, 15), misses: 1, alerted: false });
+  assert.equal((await tick(caracas(7, 31, 16), watchdogEnv(gap))).length, 0);
+  assert.equal(stateOf(gap).misses, 1);
+});
+
+test("the watchdog is opt-in: without GROK_WATCHDOG=on or KV it stores and sends nothing", async () => {
+  const kv = fakeKV();
+
+  assert.equal((await tick(caracas(8, 31), env({ GROK_STATE: kv }))).length, 0);
+  assert.equal(kv.store.size, 0);
+  assert.equal((await tick(caracas(8, 31), env({ GROK_WATCHDOG: "on" }))).length, 0);
+});
+
+test("a failed watchdog alert is retried on the next run, not marked as sent", async () => {
+  const kv = seeded({ lastOk: caracas(6, 3), lastSlot: caracas(7, 1), misses: 1, alerted: false });
+  const watch = watchdogEnv(kv);
+
+  const failed = await tick(caracas(8, 31), watch, () => new Response('{"ok":false}', { status: 502 }));
+  assert.equal(failed.length, 1);
+  assert.equal(stateOf(kv).alerted, false);
+
+  assert.equal((await tick(caracas(9, 31), watch)).length, 1);
+  assert.equal(stateOf(kv).alerted, true);
+});
+
+test("the alert path still forwards once and leaves the watchdog state alone", async () => {
+  const calls = stubFetch(okReply);
+  const kv = fakeKV();
+
+  const res = await worker.fetch(alertRequest(), env({ GROK_WATCHDOG: "on", GROK_STATE: kv }));
+
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(kv.store.size, 0);
+});

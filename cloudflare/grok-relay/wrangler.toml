@@ -2,9 +2,28 @@ name = "ticket-buzz-grok-relay"
 main = "worker.js"
 compatibility_date = "2024-11-01"
 
-# No cron: this Worker only answers the Grok routine's fetch.
 preview_urls = false
 
 # Keep Worker logs so a failing Telegram send is visible in the dashboard.
 [observability]
 enabled = true
+
+# --- Optional heartbeat watchdog (opt-in, off by default) -------------------
+# Uncomment all three blocks below and follow "Heartbeat watchdog" in README.md
+# to turn on missed-check alerts. Left commented, the Worker answers
+# /grok-heartbeat silently and runs no cron at all.
+#
+# 1. State store for the last heartbeat and the outage counters.
+#    Create it first (prints the id): npx wrangler kv namespace create GROK_STATE
+# [[kv_namespaces]]
+# binding = "GROK_STATE"
+# id = "<paste-namespace-id-here>"
+#
+# 2. Opt-in switch; the watchdog stays inert without this value.
+# [vars]
+# GROK_WATCHDOG = "on"
+#
+# 3. Watchdog tick at :31 every hour (UTC == Caracas for whole-hour slots).
+#    The :31 tick gives the 07:01-23:01 Caracas routine a grace window to check in.
+# [triggers]
+# crons = ["31 * * * *"]

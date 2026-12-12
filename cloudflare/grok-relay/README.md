@@ -1,5 +1,9 @@
 # Grok → Telegram relay (Cloudflare Worker)
 
+Two endpoints, one shared key: `/grok-alert` forwards a `TICKETS …` message to
+Telegram; `/grok-heartbeat` is a silent liveness ping. An **opt-in** hourly
+watchdog warns you when the Grok routine stops checking in.
+
 Why: the Grok Android app's push notifications never arrive on the phone
 (messages only sync when the app is opened), so Air Relay has no Grok
 notification to relay to the Fitbit Air. But the Grok routine **can fetch an
@@ -51,6 +55,70 @@ either the bot token or the key into any chat here.
 > If the fetch fails, say so in the alert — never skip the alert because the
 > relay failed.
 
+## Heartbeat watchdog (opt-in)
+
+Off by default: uncommenting the three blocks in `wrangler.toml` is what turns
+it on. Once on, the Worker warns you on Telegram when the hourly routine stops
+checking in — twice in a row, inside the 07:01–23:01 Caracas schedule.
+
+```
+Grok routine (hourly 07:01-23:01 Caracas) -> GET /grok-heartbeat (silent)
+                                              |
+                       cron :31 -> compare with this hour's :01 check
+                                              |
+        2 missed checks -> one Telegram warning -> heartbeat clears it
+```
+
+### Quick path
+
+1. **Create the state store** (prints the id to paste in `wrangler.toml`):
+
+   ```bash
+   cd cloudflare/grok-relay
+   npx wrangler kv namespace create GROK_STATE
+   ```
+
+2. **Uncomment the blocks** in `wrangler.toml`: the `[[kv_namespaces]]`
+   `GROK_STATE` binding (with that id), `[vars] GROK_WATCHDOG = "on"`, and
+   `[triggers] crons = ["31 * * * *"]`.
+3. **Deploy**, then **add the heartbeat line to the Grok routine** (below).
+4. **Verify** with the curl in [Test](#test): expect `ok` and no Telegram
+   message, then a warning the first morning the routine misses two checks.
+
+### Exact line to append to the Grok routine prompt
+
+> Keep the current schedule and TICKETS alert rules unchanged. After each
+> completed hourly check (07:01–23:01 Caracas), including checks with no news,
+> silently GET `https://<your-worker>/grok-heartbeat?k=<RELAY_KEY>` once.
+> Use the same private host and key as the alert URL. Never echo the key.
+> Do not send a heartbeat for an incomplete check. Send real alerts first;
+> never use /grok-alert for a heartbeat. Record heartbeat failures only in
+> the routine’s run history, not as ticket announcements.
+
+### Behavior
+
+| Situation | What happens |
+|-----------|--------------|
+| Heartbeat inside the schedule | State reset to healthy; nothing sent |
+| One missed hourly check | Counted, still silent |
+| Two missed hourly checks in a row | One Telegram warning per outage |
+| Outage continues | Still counted, no repeat warning |
+| Heartbeat returns | Outage cleared, next warning needs two new misses |
+| 00:01–06:01 Caracas (no checks scheduled) | Watchdog stays silent, counters frozen |
+| First run with empty KV | Baseline seeded, never alerts at startup |
+| Telegram send fails | Not marked as sent, retried at the next `:31` |
+
+Schedule math: Caracas is a fixed UTC-4 (no DST), so `31 * * * *` is `:31`
+local too, and the watchdog expects this hour's `:01` heartbeat.
+
+### Checklist
+
+- [ ] `GROK_STATE` namespace created and its id pasted into `wrangler.toml`.
+- [ ] `GROK_WATCHDOG = "on"` and the `:31` cron uncommented.
+- [ ] Heartbeat curl returns `ok` with no Telegram message.
+- [ ] Grok prompt has the heartbeat line above with the real key.
+- [ ] Test outage acknowledged once, then cleared by a heartbeat.
+
 ## Air Relay side (Telegram rules)
 
 - **Rules → Apps → Telegram:** preset **One pulse low** (base pattern for
@@ -64,6 +132,9 @@ either the bot token or the key into any chat here.
 ```bash
 curl "https://<your-worker>/grok-alert?k=<RELAY_KEY>&text=TICKETS%20relay%20test"
 # expect: ok  -- plus a Telegram message and a wrist buzz
+
+curl -s "https://<your-worker>/grok-heartbeat?k=<RELAY_KEY>"
+# expect: ok  -- and nothing in Telegram (heartbeats are silent)
 ```
 
 A text that does not start with `TICKETS` gets a 400; a wrong key gets a

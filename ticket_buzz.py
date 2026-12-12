@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -53,6 +54,25 @@ SOURCE_FAILURE_THRESHOLD = 3
 # Hosts known to be permanently absent. A DNS miss for one of these is expected,
 # so it stays a warning and neither fails every run nor pages anyone.
 EXPECTED_DNS_HOSTS = ("rawayana.ticketmundo.com.ve",)
+
+# Phase 1 automatic Grok webhook delivery (opt-in, disabled by default).
+# Matches the verified manual test contract: HTTPS only, Bearer auth, no
+# redirects, any 2xx accepted, bounded timeout and bounded retries.
+WEBHOOK_DEFAULT_TIMEOUT = 15.0
+WEBHOOK_MIN_TIMEOUT = 1.0
+WEBHOOK_MAX_TIMEOUT = 30.0
+WEBHOOK_TRANSIENT_ATTEMPTS = 3
+WEBHOOK_RETRY_DELAYS = (1.0, 2.0)
+WEBHOOK_TRANSIENT_STATUSES = frozenset({408, 429})
+WEBHOOK_PERSISTENT_FAILURE_RUNS = 2
+WEBHOOK_MAX_FAILED_RUNS = 6
+WEBHOOK_MAX_PENDING = 50
+WEBHOOK_MAX_HISTORY = 500
+WEBHOOK_SOURCE_POLICIES = frozenset({"always", "rawayana", "never"})
+WEBHOOK_PAYLOAD_FIELDS = ("event_id", "type", "url", "source", "detected_at", "note")
+WEBHOOK_TRUTHY = frozenset({"1", "true", "yes", "on"})
+WEBHOOK_FALSY = frozenset({"0", "false", "no", "off"})
+RAWAYANA_RE = re.compile(r"rawayana", re.IGNORECASE)
 
 # ntfy priority names mapped to their numeric level.
 # 1 min and 2 low are silent on Android -> Air Relay never buzzes, so they are refused.
@@ -117,6 +137,9 @@ class RunResult:
     warnings: list[str] = field(default_factory=list)
     dry_run_skipped: int = 0
     seeded: int = 0
+    webhook_sent: list[str] = field(default_factory=list)
+    webhook_pending: int = 0
+    webhook_failed: list[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- config
@@ -195,10 +218,37 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ConfigError(f"{where}.extract.type must be 'regex' or 'hash'")
         if kind == "regex" and not str(extract.get("pattern") or "").strip():
             raise ConfigError(f"{where}.extract.pattern is required for regex")
+        if "grok_webhook" in source:
+            policy = source.get("grok_webhook")
+            if not isinstance(policy, str) or policy not in WEBHOOK_SOURCE_POLICIES:
+                raise ConfigError(
+                    f"{where}.grok_webhook must be one of {sorted(WEBHOOK_SOURCE_POLICIES)}"
+                )
 
     official_hosts = cfg.get("official_hosts")
     if official_hosts is not None:
         normalize_official_hosts(official_hosts)
+
+    grok_webhook = cfg.get("grok_webhook")
+    if grok_webhook is not None:
+        if not isinstance(grok_webhook, dict):
+            raise ConfigError("grok_webhook must be a JSON object")
+        for forbidden in ("url", "key", "token", "secret"):
+            if forbidden in grok_webhook:
+                raise ConfigError(
+                    f"grok_webhook.{forbidden} must come from environment secrets, not config"
+                )
+        if "enabled" in grok_webhook and not isinstance(grok_webhook["enabled"], bool):
+            raise ConfigError("grok_webhook.enabled must be a boolean")
+        if "timeout_seconds" in grok_webhook:
+            raw_timeout = grok_webhook["timeout_seconds"]
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                raise ConfigError("grok_webhook.timeout_seconds must be a number of seconds")
+            if not WEBHOOK_MIN_TIMEOUT <= float(raw_timeout) <= WEBHOOK_MAX_TIMEOUT:
+                raise ConfigError(
+                    f"grok_webhook.timeout_seconds must be between "
+                    f"{int(WEBHOOK_MIN_TIMEOUT)} and {int(WEBHOOK_MAX_TIMEOUT)} seconds"
+                )
 
 
 # ---------------------------------------------------------------------------- fetch
@@ -609,6 +659,10 @@ class Monitor:
     def publish_recovered(self) -> None:
         self.health.publish_recovered()
 
+    def send_alert(self, text: str) -> bool:
+        """Send a direct Telegram warning using the existing redacted Bot API path."""
+        return self._send(text)
+
     def close(self) -> None:
         try:
             self.health.save()
@@ -625,6 +679,439 @@ def monitor_from_env(health_path: Path) -> Monitor | None:
     return Monitor(Health(health_path), TELEGRAM_API, token, chat_id)
 
 
+# ---------------------------------------------------------------- grok webhook
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _grok_webhook_enabled(cfg: dict[str, Any]) -> bool:
+    """Explicit enable/disable switch, disabled by default and fail-closed."""
+    raw = os.environ.get("TICKET_BUZZ_GROK_WEBHOOK_ENABLED", "").strip()
+    if raw:
+        lowered = raw.lower()
+        if lowered in WEBHOOK_TRUTHY:
+            return True
+        if lowered in WEBHOOK_FALSY:
+            return False
+        print(
+            "[warn] ignoring unrecognized TICKET_BUZZ_GROK_WEBHOOK_ENABLED value; "
+            "grok webhook remains disabled",
+            file=sys.stderr,
+        )
+        return False
+    block = cfg.get("grok_webhook")
+    return bool(block.get("enabled", False)) if isinstance(block, dict) else False
+
+
+def _grok_webhook_timeout(cfg: dict[str, Any]) -> tuple[float | None, str]:
+    raw_env = os.environ.get("GROK_WEBHOOK_TIMEOUT_SECONDS", "").strip()
+    if raw_env:
+        try:
+            value = float(raw_env)
+        except ValueError:
+            return None, "GROK_WEBHOOK_TIMEOUT_SECONDS must be a number of seconds"
+    else:
+        block = cfg.get("grok_webhook")
+        raw_cfg = block.get("timeout_seconds", WEBHOOK_DEFAULT_TIMEOUT) if isinstance(block, dict) else WEBHOOK_DEFAULT_TIMEOUT
+        if isinstance(raw_cfg, bool) or not isinstance(raw_cfg, (int, float)):
+            return None, "grok_webhook.timeout_seconds must be a number of seconds"
+        value = float(raw_cfg)
+    if not WEBHOOK_MIN_TIMEOUT <= value <= WEBHOOK_MAX_TIMEOUT:
+        return (
+            None,
+            f"grok webhook timeout must be between {int(WEBHOOK_MIN_TIMEOUT)} and "
+            f"{int(WEBHOOK_MAX_TIMEOUT)} seconds",
+        )
+    return value, ""
+
+
+def is_trusted_official_https_url(
+    url: str, official_hosts: list[str] | tuple[str, ...] = ()
+) -> bool:
+    """True only for a clean https:// URL on an allowlisted official host."""
+    if not url or not official_hosts:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    if "\\" in url or not url.startswith("https://"):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    parsed_host = (parsed.hostname or "").lower().rstrip(".")
+    host = url_host(url)
+    if not host or parsed_host != host or len(host) > MAX_HOST_LEN:
+        return False
+    if not all(LABEL_RE.match(label) for label in host.split(".")):
+        return False
+    return host_is_official(host, official_hosts)
+
+
+def eligible_for_grok_webhook(
+    item: Item, source: dict[str, Any], official_hosts: list[str] | tuple[str, ...] = ()
+) -> bool:
+    """Decide whether a new detection should wake Grok.
+
+    Credit-consumption safeguard: excludes generic page-hash changes, untrusted
+    or non-HTTPS URLs, explicitly disabled sources, and unrelated concerts on
+    multi-artist pages.
+    """
+    spec = source.get("extract") or {}
+    if spec.get("type") != "regex":
+        return False
+    policy = source.get("grok_webhook", "rawayana")
+    if policy == "never":
+        return False
+    if not is_trusted_official_https_url(item.url, official_hosts):
+        return False
+    if policy == "always":
+        return True
+    if policy == "rawayana":
+        snippet = item.body.splitlines()[0] if item.body else ""
+        return bool(RAWAYANA_RE.search(snippet) or RAWAYANA_RE.search(item.url))
+    return False
+
+
+def make_grok_webhook_event(item: Item, detected_at: str | None = None) -> dict[str, str]:
+    """Build a prompt-injection-safe ticket_change event with a stable event_id.
+
+    Never includes raw scraped webpage text: only trusted poller metadata and
+    the verified official URL.
+    """
+    return {
+        "event_id": f"ticket-buzz-{item.key}",
+        "type": "ticket_change",
+        "url": item.url,
+        "source": item.source,
+        "detected_at": detected_at or _utc_now(),
+        "note": (
+            f"New relevant Rawayana ticket change detected by ticket-buzz on "
+            f"configured source '{item.source}'. Verify directly on the official URL."
+        ),
+    }
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse every HTTP redirect so auth headers and payloads never leave the endpoint."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _is_transient_webhook_status(status: int) -> bool:
+    return status in WEBHOOK_TRANSIENT_STATUSES or 500 <= status < 600
+
+
+def _is_valid_webhook_endpoint_url(url: str) -> bool:
+    """Validate GROK_WEBHOOK_URL syntax up front so malformed secrets never raise or leak."""
+    if not url or not url.startswith("https://"):
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return True
+
+
+def post_grok_webhook(
+    url: str,
+    key: str,
+    payload: dict[str, Any],
+    timeout: float = WEBHOOK_DEFAULT_TIMEOUT,
+) -> tuple[bool, int | None, str, bool]:
+    """POST one ticket_change event to Grok's webhook.
+
+    Returns (accepted, http_status, safe_error, is_transient).
+    Never logs or echoes the webhook URL or Bearer key, and never follows redirects.
+    """
+    clean_url = (url or "").strip()
+    clean_key = (key or "").strip()
+    if not _is_valid_webhook_endpoint_url(clean_url):
+        return False, None, "GROK_WEBHOOK_URL must be an https:// URL", False
+    if not clean_key:
+        return False, None, "GROK_WEBHOOK_KEY is not set", False
+    if not WEBHOOK_MIN_TIMEOUT <= timeout <= WEBHOOK_MAX_TIMEOUT:
+        return (
+            False,
+            None,
+            f"grok webhook timeout must be between {int(WEBHOOK_MIN_TIMEOUT)} and "
+            f"{int(WEBHOOK_MAX_TIMEOUT)} seconds",
+            False,
+        )
+
+    wire_payload = {field: payload[field] for field in WEBHOOK_PAYLOAD_FIELDS}
+    body = json.dumps(wire_payload).encode("utf-8")
+    request = urllib.request.Request(
+        clean_url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {clean_key}",
+            "User-Agent": USER_AGENT,
+        },
+    )
+
+    try:
+        with urllib.request.build_opener(_NoRedirects).open(request, timeout=timeout) as response:
+            status = response.status
+        if 200 <= status < 300:
+            return True, status, "", False
+        return False, status, f"HTTP {status}", _is_transient_webhook_status(status)
+    except urllib.error.HTTPError as exc:
+        # Redirects (3xx) also land here and are reported, never followed.
+        status = exc.code
+        return False, status, f"HTTP {status}", _is_transient_webhook_status(status)
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+    ) as exc:
+        # Report exception type names only; urllib/http.client messages can include the URL.
+        error = type(exc).__name__
+        reason = getattr(exc, "reason", None)
+        if reason is not None:
+            error += f": {type(reason).__name__}"
+        transient = not isinstance(exc, (ValueError, http.client.InvalidURL))
+        return False, None, error, transient
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed >= 0 else 0
+
+
+class GrokWebhookState:
+    """Pending deliveries, delivered IDs, and alert latch persisted across Actions runs.
+
+    Holds only event payloads (official URL + trusted metadata) and delivery
+    counters — never secrets, never the webhook URL, never raw scraped content.
+    """
+
+    def __init__(self, path: str | os.PathLike[str]):
+        self.path = Path(path)
+        self.pending: list[dict[str, Any]] = []
+        self.delivered: dict[str, str] = {}
+        self.expired: dict[str, str] = {}
+        self.alerted: bool = False
+        self._dirty: bool = False
+        self.load()
+
+    def load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        pending = data.get("pending")
+        if isinstance(pending, list):
+            for entry in pending:
+                if isinstance(entry, dict) and isinstance(entry.get("payload"), dict):
+                    payload = entry["payload"]
+                    if all(isinstance(payload.get(k), str) for k in WEBHOOK_PAYLOAD_FIELDS):
+                        self.pending.append(
+                            {
+                                "payload": {k: payload[k] for k in WEBHOOK_PAYLOAD_FIELDS},
+                                "attempts": _safe_nonneg_int(entry.get("attempts")),
+                                "runs_failed": _safe_nonneg_int(entry.get("runs_failed")),
+                                "last_status": str(entry.get("last_status") or ""),
+                                "last_error": str(entry.get("last_error") or ""),
+                                "last_attempt_at": str(entry.get("last_attempt_at") or ""),
+                            }
+                        )
+        delivered = data.get("delivered")
+        if isinstance(delivered, dict):
+            self.delivered = {str(k): str(v) for k, v in delivered.items()}
+        expired = data.get("expired")
+        if isinstance(expired, dict):
+            self.expired = {str(k): str(v) for k, v in expired.items()}
+        self.alerted = bool(data.get("alerted"))
+
+    def has_event(self, event_id: str) -> bool:
+        if event_id in self.delivered or event_id in self.expired:
+            return True
+        return any(entry["payload"]["event_id"] == event_id for entry in self.pending)
+
+    def enqueue(self, payload: dict[str, str]) -> bool:
+        event_id = payload["event_id"]
+        if self.has_event(event_id):
+            return False
+        if len(self.pending) >= WEBHOOK_MAX_PENDING:
+            dropped = self.pending.pop(0)
+            self.expired[dropped["payload"]["event_id"]] = _utc_now()
+            self._prune_history()
+        self.pending.append(
+            {
+                "payload": {k: payload[k] for k in WEBHOOK_PAYLOAD_FIELDS},
+                "attempts": 0,
+                "runs_failed": 0,
+                "last_status": "",
+                "last_error": "",
+                "last_attempt_at": "",
+            }
+        )
+        self._dirty = True
+        return True
+
+    def mark_delivered(self, event_id: str) -> None:
+        self.pending = [e for e in self.pending if e["payload"]["event_id"] != event_id]
+        self.delivered[event_id] = _utc_now()
+        self.alerted = False
+        self._prune_history()
+        self._dirty = True
+
+    def mark_expired(self, event_id: str) -> None:
+        self.pending = [e for e in self.pending if e["payload"]["event_id"] != event_id]
+        self.expired[event_id] = _utc_now()
+        self._prune_history()
+        self._dirty = True
+
+    def mark_dirty(self) -> None:
+        self._dirty = True
+
+    def _prune_history(self) -> None:
+        for bucket in (self.delivered, self.expired):
+            if len(bucket) > WEBHOOK_MAX_HISTORY:
+                ordered = sorted(bucket.items(), key=lambda kv: kv[1])
+                bucket.clear()
+                bucket.update(ordered[-WEBHOOK_MAX_HISTORY:])
+
+    def save(self) -> None:
+        if not self._dirty:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        payload = {
+            "pending": self.pending,
+            "delivered": self.delivered,
+            "expired": self.expired,
+            "alerted": self.alerted,
+        }
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.path)
+        self._dirty = False
+
+
+def _flush_grok_webhooks(
+    cfg: dict[str, Any],
+    webhook_state: GrokWebhookState,
+    official_hosts: tuple[str, ...],
+    result: RunResult,
+    monitor: Monitor | None,
+    *,
+    sender=post_grok_webhook,
+    sleeper=time.sleep,
+) -> None:
+    """Deliver pending Grok webhook events after ntfy alerts have already completed."""
+    url = os.environ.get("GROK_WEBHOOK_URL", "")
+    key = os.environ.get("GROK_WEBHOOK_KEY", "")
+    timeout, timeout_err = _grok_webhook_timeout(cfg)
+
+    for entry in list(webhook_state.pending):
+        payload = entry["payload"]
+        event_id = payload["event_id"]
+        source_name = payload["source"]
+
+        if not is_trusted_official_https_url(payload.get("url", ""), official_hosts):
+            webhook_state.mark_expired(event_id)
+            msg = f"grok webhook dropped {event_id}: URL is not on official_hosts"
+            result.warnings.append(msg)
+            print(f"[warn] {msg}", file=sys.stderr)
+            continue
+
+        accepted = False
+        status: int | None = None
+        error = ""
+        transient = False
+        attempts_this_run = 0
+
+        if timeout is None:
+            error = timeout_err
+            transient = False
+        else:
+            for attempt in range(WEBHOOK_TRANSIENT_ATTEMPTS):
+                attempts_this_run += 1
+                accepted, status, error, transient = sender(url, key, payload, timeout)
+                if accepted or not transient:
+                    break
+                if attempt < len(WEBHOOK_RETRY_DELAYS):
+                    sleeper(WEBHOOK_RETRY_DELAYS[attempt])
+
+        entry["attempts"] += attempts_this_run
+        entry["last_attempt_at"] = _utc_now()
+        shown_status = "none" if status is None else str(status)
+
+        if accepted:
+            webhook_state.mark_delivered(event_id)
+            result.webhook_sent.append(event_id)
+            print(
+                f"[webhook] sent event_id={event_id} http_status={shown_status} "
+                f"source={source_name}"
+            )
+            continue
+
+        entry["runs_failed"] += 1
+        entry["last_status"] = shown_status
+        entry["last_error"] = error
+        webhook_state.mark_dirty()
+
+        summary = f"grok webhook failed for {event_id} ({source_name}): {error}"
+        result.webhook_failed.append(summary)
+        result.warnings.append(summary)
+        print(
+            f"[warn] grok webhook failed event_id={event_id} http_status={shown_status} "
+            f"error={error} runs_failed={entry['runs_failed']}",
+            file=sys.stderr,
+        )
+
+        persistent = (not transient) or entry["runs_failed"] >= WEBHOOK_PERSISTENT_FAILURE_RUNS
+        if persistent and not webhook_state.alerted and monitor is not None:
+            warning_text = (
+                f"ticket-buzz: Grok webhook delivery keeps failing "
+                f"(event {event_id}, source {source_name!r}, {error}). "
+                f"ntfy wrist alerts are unaffected; check GROK_WEBHOOK_URL, "
+                f"GROK_WEBHOOK_KEY and the Actions log."
+            )
+            if monitor.send_alert(warning_text):
+                webhook_state.alerted = True
+                webhook_state.mark_dirty()
+
+        if entry["runs_failed"] >= WEBHOOK_MAX_FAILED_RUNS:
+            webhook_state.mark_expired(event_id)
+            print(
+                f"[warn] grok webhook expired event_id={event_id} "
+                f"after {entry['runs_failed']} failed runs",
+                file=sys.stderr,
+            )
+
+    result.webhook_pending = len(webhook_state.pending)
+    try:
+        webhook_state.save()
+    except OSError as exc:
+        print(f"[warn] could not save grok webhook state: {exc}", file=sys.stderr)
+
+
 # ------------------------------------------------------------------------- run
 def run_once(
     cfg: dict[str, Any],
@@ -635,6 +1122,8 @@ def run_once(
     dry_run: bool = False,
     seed: bool = False,
     monitor: Monitor | None = None,
+    webhook_sender=post_grok_webhook,
+    sleeper=time.sleep,
 ) -> RunResult:
     result = RunResult()
     # Health sits beside the seen-item state so each Actions run adds to the same counts.
@@ -645,6 +1134,8 @@ def run_once(
     # load_config, and a bad allowlist must fail instead of silently flagging
     # every genuine link as unofficial.
     official_hosts = normalize_official_hosts(cfg.get("official_hosts"))
+    webhook_enabled = _grok_webhook_enabled(cfg)
+    queued_webhooks: list[dict[str, str]] = []
 
     for source in cfg["sources"]:
         timeout = float(source.get("timeout_seconds", cfg.get("timeout_seconds", DEFAULT_TIMEOUT)))
@@ -678,19 +1169,42 @@ def run_once(
                 result.dry_run_skipped += 1
                 print(f"[dry-run] would notify: {item.body.splitlines()[0][:100]}")
                 continue
+            ntfy_ok = True
             try:
                 publisher(ntfy, item)
             except NotifyError as exc:
+                ntfy_ok = False
                 result.failures.append(f"{item.source}: {exc}")
                 print(f"[warn] {exc}", file=sys.stderr)
                 if monitor is not None:
                     monitor.publish_failed()
-                continue
-            if monitor is not None:
-                monitor.publish_recovered()
-            state.mark(item.key)
-            result.notified.append(item)
-            print(f"[sent] {item.body.splitlines()[0][:100]}")
+            if ntfy_ok:
+                if monitor is not None:
+                    monitor.publish_recovered()
+                state.mark(item.key)
+                result.notified.append(item)
+                print(f"[sent] {item.body.splitlines()[0][:100]}")
+            # Queue eligible Grok webhook events after the ntfy attempt completes;
+            # network delivery runs only after all sources and ntfy alerts finish.
+            if webhook_enabled and eligible_for_grok_webhook(item, source, official_hosts):
+                queued_webhooks.append(make_grok_webhook_event(item))
+
+    if webhook_enabled and not seed and not dry_run:
+        webhook_state = GrokWebhookState(state.path.with_name("grok_webhook.json"))
+        for event in queued_webhooks:
+            webhook_state.enqueue(event)
+        if webhook_state.pending:
+            _flush_grok_webhooks(
+                cfg,
+                webhook_state,
+                official_hosts,
+                result,
+                monitor,
+                sender=webhook_sender,
+                sleeper=sleeper,
+            )
+        else:
+            webhook_state.save()
 
     if monitor is not None:
         monitor.close()
@@ -820,7 +1334,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[done] notified={len(result.notified)} "
             f"failures={len(result.failures)} warnings={len(result.warnings)} "
-            f"dry_run_skipped={result.dry_run_skipped} seeded={result.seeded}"
+            f"dry_run_skipped={result.dry_run_skipped} seeded={result.seeded} "
+            f"webhook_sent={len(result.webhook_sent)} webhook_pending={result.webhook_pending}"
         )
         return 1 if result.failures else 0
 

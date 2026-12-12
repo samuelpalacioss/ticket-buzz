@@ -77,7 +77,13 @@ python3 -m unittest test_grok_webhook -v
 
 ## Turning automation on later
 
-Out of scope until Grok confirms it receives these events and answers at an
-acceptable latency. Whatever sends real events then keeps this contract: one
-POST per detected change, a unique `event_id` per change, the same id reused on
-retries, any `2xx` accepted.
+Now that this manual proof succeeded, Phase 1 automatic per-change delivery is
+implemented in `ticket_buzz.py` and `.github/workflows/poll.yml` using the same
+contract (`Authorization: Bearer <key>`, HTTPS only, no redirects, any `2xx`
+accepted, `type="ticket_change"`, stable `event_id` reused on retries, trusted
+official URLs only, and no raw scraped content in `note`).
+
+Automatic delivery stays **disabled by default** until the repository variable
+`GROK_WEBHOOK_ENABLED` is explicitly set to `true` (see the *Automatic Grok
+webhook delivery* section in `README.md` for trigger rules, activation, and
+rollback). This manual workflow remains unchanged for standalone testing.

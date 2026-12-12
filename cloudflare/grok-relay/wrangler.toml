@@ -8,22 +8,26 @@ preview_urls = false
 [observability]
 enabled = true
 
-# --- Optional heartbeat watchdog (opt-in, off by default) -------------------
-# Uncomment all three blocks below and follow "Heartbeat watchdog" in README.md
-# to turn on missed-check alerts. Left commented, the Worker answers
-# /grok-heartbeat silently and runs no cron at all.
-#
+# --- Heartbeat watchdog (enabled for production) ---------------------------
+# These three blocks are intentionally active: the state store, the opt-in
+# switch and the hourly tick live in the deployed Worker, so a plain
+# `wrangler deploy` from this repository must carry them. Comment them out and
+# the Worker answers /grok-heartbeat silently and runs no cron at all, which
+# silently removes missed-check alerts. See "Heartbeat watchdog" in README.md.
+
 # 1. State store for the last heartbeat and the outage counters.
-#    Create it first (prints the id): npx wrangler kv namespace create GROK_STATE
-# [[kv_namespaces]]
-# binding = "GROK_STATE"
-# id = "<paste-namespace-id-here>"
-#
+#    This is the live production namespace: a different id makes the watchdog
+#    read an empty namespace and drop the outage counters. A fresh deployment
+#    creates its own with: npx wrangler kv namespace create GROK_STATE
+[[kv_namespaces]]
+binding = "GROK_STATE"
+id = "035a52820fde4fb1be4654b3c4daed3e"
+
 # 2. Opt-in switch; the watchdog stays inert without this value.
-# [vars]
-# GROK_WATCHDOG = "on"
-#
+[vars]
+GROK_WATCHDOG = "on"
+
 # 3. Watchdog tick at :31 every hour (UTC == Caracas for whole-hour slots).
 #    The :31 tick gives the 07:01-23:01 Caracas routine a grace window to check in.
-# [triggers]
-# crons = ["31 * * * *"]
+[triggers]
+crons = ["31 * * * *"]

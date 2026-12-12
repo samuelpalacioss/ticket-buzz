@@ -55,11 +55,18 @@ either the bot token or the key into any chat here.
 > If the fetch fails, say so in the alert — never skip the alert because the
 > relay failed.
 
-## Heartbeat watchdog (opt-in)
+## Heartbeat watchdog (enabled in config)
 
-Off by default: uncommenting the three blocks in `wrangler.toml` is what turns
-it on. Once on, the Worker warns you on Telegram when the hourly routine stops
+`wrangler.toml` ships the watchdog **on** for production: the `GROK_STATE` KV
+binding, `GROK_WATCHDOG = "on"` and the `:31` cron are committed, so a plain
+`wrangler deploy` from this repository keeps missed-check alerts working. Once
+on, the Worker warns you on Telegram when the hourly routine stops
 checking in — twice in a row, inside the 07:01–23:01 Caracas schedule.
+
+> The KV `id` in `wrangler.toml` is the namespace holding the live heartbeat
+> state: changing it makes the watchdog read an empty namespace and lose the
+> outage counters. To deploy without the watchdog (a scratch Worker), comment
+> the three blocks back out; `config.test.mjs` fails if you do that by accident.
 
 ```
 Grok routine (hourly 07:01-23:01 Caracas) -> GET /grok-heartbeat (silent)
@@ -71,19 +78,15 @@ Grok routine (hourly 07:01-23:01 Caracas) -> GET /grok-heartbeat (silent)
 
 ### Quick path
 
-1. **Create the state store** (prints the id to paste in `wrangler.toml`):
-
-   ```bash
-   cd cloudflare/grok-relay
-   npx wrangler kv namespace create GROK_STATE
-   ```
-
-2. **Uncomment the blocks** in `wrangler.toml`: the `[[kv_namespaces]]`
-   `GROK_STATE` binding (with that id), `[vars] GROK_WATCHDOG = "on"`, and
-   `[triggers] crons = ["31 * * * *"]`.
-3. **Deploy**, then **add the heartbeat line to the Grok routine** (below).
-4. **Verify** with the curl in [Test](#test): expect `ok` and no Telegram
+1. **Deploy** `wrangler.toml` as committed: the `GROK_STATE` binding, the
+   `[vars] GROK_WATCHDOG = "on"` switch and `[triggers] crons = ["31 * * * *"]`
+   are already active. Then **add the heartbeat line to the Grok routine**.
+2. **Verify** with the curl in [Test](#test): expect `ok` and no Telegram
    message, then a warning the first morning the routine misses two checks.
+3. **Deploying to a different account?** Create your own namespace
+   (`npx wrangler kv namespace create GROK_STATE`) and paste the printed id over
+   the committed one — the committed id belongs to the account already running
+   this Worker.
 
 ### Exact line to append to the Grok routine prompt
 
@@ -113,8 +116,9 @@ local too, and the watchdog expects this hour's `:01` heartbeat.
 
 ### Checklist
 
-- [ ] `GROK_STATE` namespace created and its id pasted into `wrangler.toml`.
-- [ ] `GROK_WATCHDOG = "on"` and the `:31` cron uncommented.
+- [ ] `wrangler.toml` still binds `GROK_STATE` to the live namespace id.
+- [ ] `GROK_WATCHDOG = "on"` and the `:31` cron still active in `wrangler.toml`.
+- [ ] `node --test cloudflare/grok-relay/*.test.mjs` passes (config guard included).
 - [ ] Heartbeat curl returns `ok` with no Telegram message.
 - [ ] Grok prompt has the heartbeat line above with the real key.
 - [ ] Test outage acknowledged once, then cleared by a heartbeat.
@@ -147,4 +151,6 @@ plain 404. Nothing is sent in either case.
 - Leaked bot token: revoke it via BotFather (`/revoke`) and set the new one
   with `wrangler secret put TELEGRAM_BOT_TOKEN`.
 
-Tests (no network, no deploy): `node --test cloudflare/grok-relay/worker.test.mjs`
+Tests (no network, no deploy): `node --test cloudflare/grok-relay/*.test.mjs`
+(`worker.test.mjs` covers behavior, `config.test.mjs` guards the committed
+watchdog bindings, cron and the absence of secrets).

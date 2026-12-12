@@ -30,6 +30,11 @@ jobs:
       # The topic name is effectively a password, so it comes from a GitHub
       # Secret and is never committed to this repository.
       TICKET_BUZZ_NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      # Optional monitoring. Set BOTH secrets to get a direct Telegram warning
+      # after three consecutive unexpected source failures or when an ntfy
+      # publish fails. Unset (or only one set) keeps the previous silent run.
+      TICKET_BUZZ_TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TICKET_BUZZ_TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -51,18 +56,18 @@ jobs:
       - name: Commit seen state
         if: always()
         run: |
-          if [ ! -f state/seen.json ]; then
-            echo "No state file yet, nothing to commit."
+          for file in state/seen.json state/health.json; do
+            if [ -f "$file" ]; then
+              git add "$file"
+            fi
+          done
+          if git diff --cached --quiet; then
+            echo "Nothing new to record."
             exit 0
           fi
           git config user.name "ticket-buzz bot"
           git config user.email "ticket-buzz@users.noreply.github.com"
-          git add state/seen.json
-          if git diff --cached --quiet; then
-            echo "Nothing new notified."
-            exit 0
-          fi
-          git commit -m "ticket-buzz: record notified items [skip ci]"
+          git commit -m "ticket-buzz: record notified items and failure counts [skip ci]"
           git push
 
       - name: Report outcome

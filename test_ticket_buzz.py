@@ -4,12 +4,16 @@ Each test asserts an observable effect through the public interface:
 HTTP requests actually emitted, exit codes, and state-file bytes.
 """
 
+import contextlib
+import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -1116,6 +1120,159 @@ class TicketmundoLandingWatch(ServerCase):
         self.assertEqual(
             self.posts(), [], "static pages must never buzz on their own bytes"
         )
+
+
+class DnsClassification(unittest.TestCase):
+    """A missing hostname is told apart from every other fetch failure."""
+
+    def test_a_dns_miss_is_a_dns_error_and_other_failures_are_not(self):
+        miss = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        with patch("urllib.request.urlopen", side_effect=miss):
+            with self.assertRaises(tb.DnsError):
+                tb.fetch("https://rawayana.ticketmundo.com.ve/")
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=urllib.error.HTTPError("https://x/", 500, "boom", {}, None),
+        ):
+            with self.assertRaises(tb.FetchError) as caught:
+                tb.fetch("https://example.com/")
+        self.assertNotIsInstance(caught.exception, tb.DnsError)
+
+
+class FailureMonitoring(ServerCase):
+    """Warns on Telegram after repeated source failures and on any publish failure."""
+
+    routes = {
+        "/page": (200, "TICKETS ON SALE https://ex.com/t/1"),
+        "/dead": (500, "boom"),
+        "/tix-test": (200, "ok"),
+        "/botTEST-TOKEN/sendMessage": (200, '{"ok":true}'),
+    }
+
+    def _source(self, name="dead", path="/dead"):
+        return {
+            "name": name,
+            "url": f"{self.base}{path}",
+            "timeout_seconds": 2,
+            "extract": {"type": "regex", "pattern": r"TICKETS[^<\n]*"},
+        }
+
+    def _monitor(self, token="TEST-TOKEN"):
+        health = tb.Health(Path(self.tmp.name) / "health.json")
+        return tb.Monitor(health, self.base, token, "chat-1")
+
+    def _alerts(self):
+        return [c for c in self.posts() if c["path"].endswith("/sendMessage")]
+
+    def _health(self):
+        path = Path(self.tmp.name) / "health.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+    def _run(self, cfg, **kwargs):
+        return tb.run_once(cfg, tb.State(self.state_path), monitor=self._monitor(), **kwargs)
+
+    def test_third_consecutive_failure_warns_once_and_the_count_persists(self):
+        cfg = self.config(sources=[self._source()])
+        for _ in range(4):
+            self.assertEqual(len(self._run(cfg).failures), 1)
+
+        alerts = self._alerts()
+        self.assertEqual(len(alerts), 1, "warn on the third failure, never on every run")
+        self.assertIn("dead", alerts[0]["body"].decode())
+        self.assertEqual(self._health()["sources"]["dead"]["consecutive"], 4)
+
+    def test_a_success_resets_the_streak_so_the_next_outage_warns_again(self):
+        cfg = self.config(sources=[self._source()])
+        for _ in range(2):
+            self._run(cfg)
+        self.assertEqual(self._alerts(), [], "two failures must stay quiet")
+
+        _Handler.routes["/dead"] = (200, "TICKETS ON SALE https://ex.com/t/1")
+        self._run(cfg)
+        _Handler.routes["/dead"] = (500, "boom")
+        for _ in range(3):
+            self._run(cfg)
+        self.assertEqual(len(self._alerts()), 1, "a recovered source starts a fresh streak")
+
+    def test_a_publish_failure_warns_immediately_once_and_keeps_the_item(self):
+        _Handler.routes["/tix-test"] = (500, "boom")
+        cfg = self.config(sources=[self._source("band-site", "/page")])
+        for _ in range(3):
+            self.assertEqual(len(self._run(cfg).failures), 1)
+        self.assertEqual(self.state(), {}, "a failed publish must still be retried")
+        self.assertEqual(len(self._alerts()), 1, "one warning per outage, not per run")
+        self.assertIn("ntfy", self._alerts()[0]["body"].decode().lower())
+
+        _Handler.routes["/tix-test"] = (200, "ok")
+        self._run(cfg)
+        self.assertEqual(len(self.state()), 1, "recovery publishes the kept item")
+
+        _Handler.routes["/page"] = (200, "TICKETS AGAIN https://ex.com/t/2")
+        _Handler.routes["/tix-test"] = (500, "boom")
+        self._run(cfg)
+        self.assertEqual(len(self._alerts()), 2, "a new outage after recovery warns again")
+
+    def test_only_the_known_missing_dns_host_is_suppressed(self):
+        def dns_miss(url, timeout):
+            raise tb.DnsError(f"cannot resolve {tb.url_host(url)}: missing")
+
+        known = self.config(sources=[self._source("ticketmundo rawayana landing", "/x")])
+        known["sources"][0]["url"] = "https://rawayana.ticketmundo.com.ve/"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TICKET_BUZZ_")}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(len(tb.run_once(known, tb.State(self.state_path), fetcher=dns_miss).failures), 1)
+        for _ in range(3):
+            result = self._run(known, fetcher=dns_miss)
+            self.assertEqual(result.failures, [], "the expected miss must not fail the run")
+            self.assertEqual(len(result.warnings), 1)
+        self.assertEqual(self._alerts(), [], "an expected DNS miss never warns")
+        self.assertEqual(self._health(), {}, "and it is not counted as a failure")
+
+        other = self.config(sources=[self._source("other", "/x")])
+        other["sources"][0]["url"] = "https://gone.example.com/"
+        for _ in range(3):
+            self.assertEqual(len(self._run(other, fetcher=dns_miss).failures), 1)
+        self.assertEqual(len(self._alerts()), 1, "only the known host is suppressed")
+
+    def test_a_failed_telegram_warning_leaks_no_token_and_is_retried(self):
+        _Handler.routes["/botSECRET-TOKEN/sendMessage"] = (500, "nope")
+        cfg = self.config(sources=[self._source()])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            for _ in range(3):
+                tb.run_once(cfg, tb.State(self.state_path), monitor=self._monitor("SECRET-TOKEN"))
+        self.assertEqual(len(self._alerts()), 1)
+        self.assertNotIn("SECRET-TOKEN", stderr.getvalue(), "the token must never be logged")
+        self.assertNotIn("SECRET-TOKEN", json.dumps(self._health()))
+        self.assertFalse(self._health()["sources"]["dead"]["alerted"], "unsent alerts retry")
+
+        _Handler.routes["/botSECRET-TOKEN/sendMessage"] = (200, '{"ok":true}')
+        tb.run_once(cfg, tb.State(self.state_path), monitor=self._monitor("SECRET-TOKEN"))
+        self.assertEqual(len(self._alerts()), 2)
+        self.assertTrue(self._health()["sources"]["dead"]["alerted"])
+
+    def test_without_the_optional_secrets_nothing_is_sent_or_written(self):
+        cfg = self.config(sources=[self._source()])
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TICKET_BUZZ_")}
+        with patch.dict(os.environ, env, clear=True):
+            for _ in range(3):
+                self.assertEqual(len(tb.run_once(cfg, tb.State(self.state_path)).failures), 1)
+        self.assertEqual(self._alerts(), [])
+        self.assertFalse((Path(self.tmp.name) / "health.json").exists())
+
+    def test_the_actions_secrets_wire_the_monitor_beside_the_state_file(self):
+        cfg = self.config(sources=[self._source()])
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TICKET_BUZZ_")}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(tb.monitor_from_env(self.state_path.with_name("health.json")))
+        env.update(
+            {"TICKET_BUZZ_TELEGRAM_BOT_TOKEN": "TEST-TOKEN", "TICKET_BUZZ_TELEGRAM_CHAT_ID": "chat-1"}
+        )
+        with patch.dict(os.environ, env, clear=True), patch.object(tb, "TELEGRAM_API", self.base):
+            for _ in range(3):
+                self.assertEqual(len(tb.run_once(cfg, tb.State(self.state_path)).failures), 1)
+        self.assertEqual(len(self._alerts()), 1)
+        self.assertEqual(self._health()["sources"]["dead"]["consecutive"], 3)
 
 
 if __name__ == "__main__":

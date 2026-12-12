@@ -38,7 +38,7 @@ python ticket_buzz.py run --config config.json          # loop on each source's 
 python ticket_buzz.py run --once --config config.json   # one pass (Task Scheduler)
 ```
 
-Tests: `python -m unittest test_ticket_buzz -v` (55 tests, no network access needed).
+Tests: `python -m unittest test_ticket_buzz -v` (63 tests, no network access needed).
 
 ## Config
 
@@ -373,3 +373,32 @@ Caveats, honestly:
   runs stop appearing in the Actions tab, the dispatcher itself is broken, not GitHub's
   scheduler. (The workflow's concurrency group serializes runs and seen-state dedupe
   still apply to manual runs overlapping a dispatch.)
+
+## Failure monitoring (opt-in)
+
+Silence should mean "nothing to report", not "the poller died". Set two Actions secrets and
+the poller warns you on Telegram after three consecutive unexpected source failures, and
+immediately when an ntfy publish fails. Without **both** secrets nothing changes.
+
+Quick path:
+
+1. Create a bot with **@BotFather**, then get your chat id (message the bot, open
+   `https://api.telegram.org/bot<token>/getUpdates`).
+2. In the repo, go to **Settings -> Secrets and variables -> Actions**: add
+   `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+3. Run the workflow once and check that chat.
+
+| Behavior | Detail |
+| --- | --- |
+| Warning channel | Telegram Bot API directly, so it still works when ntfy is the broken hop |
+| Source warning | Third consecutive unexpected failure; one warning per outage (4, 5, ... stay quiet until a success re-arms it) |
+| Recovery | A successful fetch resets the streak, so the next outage can warn again |
+| Publish warning | First failed ntfy publish; one per outage, reset by the next successful publish |
+| Expected DNS miss | With monitoring on, `rawayana.ticketmundo.com.ve` not resolving is a warning, not a failure, and never warns |
+| Persistence | `state/health.json`, committed by the workflow like `state/seen.json` |
+| Secret handling | Token and chat id come from the environment, are never logged, and never reach state |
+
+Checklist:
+
+- [ ] Both secrets exist; with either one missing, monitoring stays off.
+- [ ] `state/health.json` appears after the first recorded failure.

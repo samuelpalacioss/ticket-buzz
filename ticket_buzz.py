@@ -30,9 +30,11 @@ import json
 import os
 import re
 import secrets
+import socket
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +44,15 @@ DEFAULT_TIMEOUT = 15
 DEFAULT_INTERVAL = 120
 MAX_STATE_ENTRIES = 5000
 USER_AGENT = "ticket-buzz/1.0 (+personal ticket watcher)"
+
+# Monitoring is opt-in: it needs both Telegram Actions secrets and stays silent
+# (previous behaviour) without them. It never publishes through ntfy, because an
+# unreachable ntfy is one of the incidents it reports.
+TELEGRAM_API = "https://api.telegram.org"
+SOURCE_FAILURE_THRESHOLD = 3
+# Hosts known to be permanently absent. A DNS miss for one of these is expected,
+# so it stays a warning and neither fails every run nor pages anyone.
+EXPECTED_DNS_HOSTS = ("rawayana.ticketmundo.com.ve",)
 
 # ntfy priority names mapped to their numeric level.
 # 1 min and 2 low are silent on Android -> Air Relay never buzzes, so they are refused.
@@ -76,6 +87,10 @@ class ConfigError(Exception):
 
 class FetchError(Exception):
     """A source could not be read."""
+
+
+class DnsError(FetchError):
+    """A source hostname does not resolve."""
 
 
 class RateLimited(FetchError):
@@ -201,7 +216,13 @@ def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
         if exc.code == 429:
             raise RateLimited(f"HTTP 429 for {url}: rate limited, retrying next run") from exc
         raise FetchError(f"HTTP {exc.code} for {url}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except urllib.error.URLError as exc:
+        # A hostname that does not exist is retried like any other outage, but it
+        # is classified apart so an expected one can stay quiet.
+        if isinstance(getattr(exc, "reason", None), socket.gaierror):
+            raise DnsError(f"cannot resolve {url_host(url) or url}: {exc.reason}") from exc
+        raise FetchError(f"cannot reach {url}: {exc}") from exc
+    except (TimeoutError, OSError) as exc:
         raise FetchError(f"cannot reach {url}: {exc}") from exc
 
 
@@ -260,6 +281,11 @@ def url_host(url: str) -> str:
         return ""
     match = HOST_RE.match(url or "")
     return (match.group(1) if match else "").lower().rstrip(".")
+
+
+def expected_dns_failure(url: str, exc: BaseException) -> bool:
+    """True only for a DNS miss on a host we know is not live yet."""
+    return isinstance(exc, DnsError) and url_host(url) in EXPECTED_DNS_HOSTS
 
 
 def host_is_official(host: str, official_hosts: list[str] | tuple[str, ...] = ()) -> bool:
@@ -455,6 +481,150 @@ def publish(ntfy: dict[str, Any], item: Item, timeout: float | None = None) -> N
         raise NotifyError(f"cannot reach {url}: {exc}") from exc
 
 
+# --------------------------------------------------------------------- monitor
+class Health:
+    """Consecutive failure counts persisted so separate Actions runs add up.
+
+    Saved next to the seen-item state and committed by the workflow. It holds only
+    source names, counts and whether a warning was already sent: no errors or secrets.
+    """
+
+    def __init__(self, path: str | os.PathLike[str]):
+        self.path = Path(path)
+        self.sources: dict[str, dict[str, Any]] = {}
+        self.publish_alerted = False
+        self._dirty = False
+        self.load()
+
+    def load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        data = data if isinstance(data, dict) else {}
+        for name, entry in (data.get("sources") or {}).items():
+            if isinstance(entry, dict):
+                self.sources[str(name)] = {
+                    "consecutive": int(entry.get("consecutive") or 0),
+                    "alerted": bool(entry.get("alerted")),
+                }
+        self.publish_alerted = bool((data.get("publish") or {}).get("alerted"))
+
+    def save(self) -> None:
+        if not self._dirty:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        payload = {"sources": self.sources, "publish": {"alerted": self.publish_alerted}}
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.path)
+        self._dirty = False
+
+    def source_failed(self, name: str) -> bool:
+        """Count an unexpected failure; True only when a new warning is due."""
+        entry = self.sources.setdefault(name, {"consecutive": 0, "alerted": False})
+        entry["consecutive"] += 1
+        self._dirty = True
+        return entry["consecutive"] >= SOURCE_FAILURE_THRESHOLD and not entry["alerted"]
+
+    def source_warned(self, name: str) -> None:
+        self.sources[name]["alerted"] = True
+        self._dirty = True
+
+    def source_recovered(self, name: str) -> None:
+        if self.sources.pop(name, None) is not None:
+            self._dirty = True
+
+    def publish_warned(self) -> None:
+        self.publish_alerted = True
+        self._dirty = True
+
+    def publish_recovered(self) -> None:
+        if self.publish_alerted:
+            self.publish_alerted = False
+            self._dirty = True
+
+
+class TelegramError(Exception):
+    """A monitoring alert could not be delivered."""
+
+
+class Monitor:
+    """Turns health state into at most one direct Telegram warning per incident.
+
+    Direct Bot API, not ntfy: an unreachable ntfy is one of the incidents reported.
+    """
+
+    def __init__(self, health: Health, api: str, token: str, chat_id: str):
+        self.health = health
+        self.api = api
+        self.token = token
+        self.chat_id = chat_id
+
+    def _send(self, text: str) -> bool:
+        url = f"{self.api.rstrip('/')}/bot{self.token}/sendMessage"
+        data = urllib.parse.urlencode({"chat_id": self.chat_id, "text": text}).encode()
+        request = urllib.request.Request(
+            url, data=data, headers={"User-Agent": USER_AGENT}, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=DEFAULT_TIMEOUT) as response:
+                status = response.status
+            if status >= 300:
+                print(f"[warn] telegram rejected the alert with HTTP {status}", file=sys.stderr)
+                return False
+            print("[warn] telegram alert sent")
+            return True
+        except urllib.error.HTTPError as exc:
+            error = f"telegram rejected the alert with HTTP {exc.code}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # Anything echoed from the request URL must not carry the token.
+            error = f"cannot reach telegram: {str(exc).replace(self.token, '<redacted>')}"
+        print(f"[warn] telegram alert not delivered: {error}", file=sys.stderr)
+        return False
+
+    def source_failed(self, name: str, error: str) -> None:
+        if not self.health.source_failed(name):
+            return
+        text = (
+            f"ticket-buzz: source {name!r} keeps failing, so a ticket drop "
+            f"could be missed.\n{error}"
+        )
+        if self._send(text):
+            self.health.source_warned(name)
+
+    def source_recovered(self, name: str) -> None:
+        self.health.source_recovered(name)
+
+    def publish_failed(self) -> None:
+        if self.health.publish_alerted:
+            return
+        text = (
+            "ticket-buzz: publishing to ntfy failed, so no ticket alert can reach "
+            "the phone. Check the ntfy topic/server and the Actions log."
+        )
+        if self._send(text):
+            self.health.publish_warned()
+
+    def publish_recovered(self) -> None:
+        self.health.publish_recovered()
+
+    def close(self) -> None:
+        try:
+            self.health.save()
+        except OSError as exc:
+            print(f"[warn] could not save failure counts: {exc}", file=sys.stderr)
+
+
+def monitor_from_env(health_path: Path) -> Monitor | None:
+    """Opt-in: both Actions secrets present, otherwise previous quiet behaviour."""
+    token = os.environ.get("TICKET_BUZZ_TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TICKET_BUZZ_TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return None
+    return Monitor(Health(health_path), TELEGRAM_API, token, chat_id)
+
+
 # ------------------------------------------------------------------------- run
 def run_once(
     cfg: dict[str, Any],
@@ -464,8 +634,12 @@ def run_once(
     publisher=publish,
     dry_run: bool = False,
     seed: bool = False,
+    monitor: Monitor | None = None,
 ) -> RunResult:
     result = RunResult()
+    # Health sits beside the seen-item state so each Actions run adds to the same counts.
+    if monitor is None:
+        monitor = monitor_from_env(state.path.with_name("health.json"))
     ntfy = cfg["ntfy"]
     # Validate here too: run_once is the public entry point for callers that skip
     # load_config, and a bad allowlist must fail instead of silently flagging
@@ -481,9 +655,17 @@ def run_once(
             print(f"[warn] {exc}", file=sys.stderr)
             continue
         except FetchError as exc:
+            if monitor is not None and expected_dns_failure(source["url"], exc):
+                result.warnings.append(f"{source['name']}: {exc}")
+                print(f"[warn] {exc} (expected: host is not live yet)", file=sys.stderr)
+                continue
             result.failures.append(f"{source['name']}: {exc}")
             print(f"[warn] {exc}", file=sys.stderr)
+            if monitor is not None:
+                monitor.source_failed(source["name"], str(exc))
             continue
+        if monitor is not None:
+            monitor.source_recovered(source["name"])
 
         for item in extract_items(text, source, official_hosts):
             if state.seen(item.key):
@@ -501,11 +683,17 @@ def run_once(
             except NotifyError as exc:
                 result.failures.append(f"{item.source}: {exc}")
                 print(f"[warn] {exc}", file=sys.stderr)
+                if monitor is not None:
+                    monitor.publish_failed()
                 continue
+            if monitor is not None:
+                monitor.publish_recovered()
             state.mark(item.key)
             result.notified.append(item)
             print(f"[sent] {item.body.splitlines()[0][:100]}")
 
+    if monitor is not None:
+        monitor.close()
     return result
 
 

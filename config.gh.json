@@ -8,11 +8,16 @@
   },
   "state_file": "state/seen.json",
   "official_hosts": ["ticketmundo.com.ve", "rawayana.com", "58-nation.com", "seated.com"],
+  "grok_webhook": {
+    "enabled": false,
+    "timeout_seconds": 15
+  },
   "sources": [
     {
       "name": "rawayana.com",
       "url": "https://www.rawayana.com",
       "timeout_seconds": 15,
+      "grok_webhook": "always",
       "extract": {
         "type": "regex",
         "pattern": "reveal_at\\s*=\\s*'[^'\\n]+'[^\\n]*|\\[[^\\]\\n]*caracas[^\\]\\n]*\\]|(?:entradas|boletos)[^\\n]*https?://\\S+",
@@ -23,6 +28,7 @@
       "name": "seated api caracas",
       "url": "https://cdn.seated.com/api/tour/fae0a0dd-1167-44d2-95e9-3570e7446f52?include=tour-events",
       "timeout_seconds": 15,
+      "grok_webhook": "always",
       "extract": {
         "type": "regex",
         "pattern": "\"ends-at-date-local\":\"[^\"]+\"[^\\n]{0,600}?\"formatted-address\":\"[^\"]*caracas[^\"]*\"",
@@ -33,6 +39,7 @@
       "name": "dondeeselafter tour",
       "url": "https://www.dondeeselafter.com/rawayana-tour",
       "timeout_seconds": 15,
+      "grok_webhook": "never",
       "extract": {
         "type": "regex",
         "pattern": "data-artist-id=\"[^\"]+\"",
@@ -43,6 +50,7 @@
       "name": "ticketmundo home landings",
       "url": "https://ticketmundo.com.ve/",
       "timeout_seconds": 15,
+      "grok_webhook": "rawayana",
       "extract": {
         "type": "regex",
         "pattern": "https://[a-z0-9-]{3,40}\\.ticketmundo\\.com\\.ve/"
@@ -52,6 +60,7 @@
       "name": "ticketmundo conciertos landings",
       "url": "https://conciertos.ticketmundo.com.ve/",
       "timeout_seconds": 15,
+      "grok_webhook": "rawayana",
       "extract": {
         "type": "regex",
         "pattern": "https://[a-z0-9-]{3,40}\\.ticketmundo\\.com\\.ve/"
@@ -61,6 +70,7 @@
       "name": "ticketmundo rawayana landing",
       "url": "https://rawayana.ticketmundo.com.ve/",
       "timeout_seconds": 15,
+      "grok_webhook": "always",
       "extract": {
         "type": "regex",
         "pattern": "rawayana[^<\n]{0,240}",
@@ -71,6 +81,7 @@
       "name": "58-nation.com",
       "url": "https://58-nation.com",
       "timeout_seconds": 15,
+      "grok_webhook": "rawayana",
       "extract": {
         "type": "regex",
         "pattern": "(rawayana|caracas)[^<\\n]{0,240}",

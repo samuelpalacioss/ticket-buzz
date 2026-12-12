@@ -38,7 +38,7 @@ python ticket_buzz.py run --config config.json          # loop on each source's 
 python ticket_buzz.py run --once --config config.json   # one pass (Task Scheduler)
 ```
 
-Tests: `python -m unittest test_ticket_buzz -v` (63 tests, no network access needed).
+Tests: `python3 -m unittest discover -v` (poller, manual webhook test, and Phase 1 webhook delivery; no live network access needed).
 
 ## Config
 
@@ -56,6 +56,9 @@ Tests: `python -m unittest test_ticket_buzz -v` (63 tests, no network access nee
 | `sources[].extract.type` | `regex` (one item per match) or `hash` (notify on any page change) |
 | `sources[].extract.pattern` | Regex. Put your signal words here: `tickets\|on sale\|presale` |
 | `official_hosts` | Optional allowlist of bare domains. A link on one of these — or on a subdomain, so `ticketmundo.com.ve` covers `rawayana.ticketmundo.com.ve` — wins the tap target; every other link in the same match is named in the body on a `NOT OFFICIAL` line. Entries must be bare, valid domains: a full URL, a port, a path, a dotless entry like `com`, or a malformed hostname like `ra_wayana.com` or `rawayana..com` is a config error. Unset means pass the first link through, exactly as before. See *Official links vs resale* below |
+| `grok_webhook.enabled` | Optional boolean switch for Phase 1 automatic Grok webhook delivery (default `false`; overridden by `TICKET_BUZZ_GROK_WEBHOOK_ENABLED`). URL and key are **never** allowed in config — they come from `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` env secrets |
+| `grok_webhook.timeout_seconds` | Optional HTTP timeout in seconds for Grok webhook POSTs (`1`–`30`, default `15`) |
+| `sources[].grok_webhook` | Optional per-source webhook relevance policy: `"always"` (dedicated Rawayana ticket source), `"rawayana"` (default — only when the matched snippet or trusted URL mentions `rawayana`), or `"never"` (never triggers Grok) |
 
 **Prefer `regex` over `hash`.** `hash` fires on *any* byte change — timestamps, ad rotation,
 A/B markup — so it is noisy on real sites. Use it only for a page with no stable anchor.
@@ -402,3 +405,38 @@ Checklist:
 
 - [ ] Both secrets exist; with either one missing, monitoring stays off.
 - [ ] `state/health.json` appears after the first recorded failure.
+
+## Automatic Grok webhook delivery (Phase 1, disabled by default)
+
+When explicitly enabled, the GitHub poller wakes Grok's detection-only `Rawayana Watch` webhook **only** on new, relevant Rawayana ticket detections — never on every 10-minute poll.
+
+### Trigger rules & credit-consumption safeguards
+
+| Source (`config.gh.json`) | Policy | Triggers Grok? |
+| --- | --- | --- |
+| `rawayana.com` | `always` | New Caracas tour row, `REVEAL_AT` change, or `entradas`/`boletos` match (official HTTPS URL only) |
+| `seated api caracas` | `always` | New Caracas event in Rawayana's Seated tour API |
+| `ticketmundo rawayana landing` | `always` | Only once `rawayana.ticketmundo.com.ve` resolves and serves Rawayana text (expected DNS warnings never trigger) |
+| `ticketmundo home landings` / `ticketmundo conciertos landings` | `rawayana` | Only new Ticketmundo landings whose URL/snippet mentions `rawayana` (unrelated concerts like Morat, Los Mesoneros, Lasso stay ntfy-only) |
+| `58-nation.com` | `rawayana` | Only matches mentioning `rawayana` (unrelated Caracas shows or generic producer text stay ntfy-only) |
+| `dondeeselafter tour` | `never` | Never (third-party aggregator sentinel; also absent from `official_hosts`) |
+
+Always excluded: `hash` (generic page-change) sources, baseline `--seed` runs, `--dry-run` runs, duplicate items, fetch/HTTP/DNS failures, HTTP 429 warnings, expected DNS warnings, and any URL that is not an `https://` URL on `official_hosts`.
+
+### Delivery contract & safety
+
+- **HTTP contract**: `POST <GROK_WEBHOOK_URL>` (`https://` only) with `Content-Type: application/json` and `Authorization: Bearer <GROK_WEBHOOK_KEY>`. Redirects (`3xx`) are never followed. Any `2xx` is accepted. Request timeout is strictly bounded to `1`–`30` seconds (default `15`).
+- **Payload**: exact JSON keys `event_id` (`ticket-buzz-<sha1>`), `type` (`"ticket_change"`), `url` (trusted official HTTPS URL only), `source` (configured source name), `detected_at` (UTC ISO-8601), and `note` (poller-authored text — **never** raw scraped content).
+- **ntfy independence**: every source poll and every ntfy wrist alert finishes **before** any webhook POST runs. A webhook timeout, HTTP error, or misconfiguration never delays, blocks, or duplicates ntfy alerts and never causes exit code 2. Conversely, an ntfy failure does not block Grok delivery, and webhook deduplication prevents duplicates when ntfy retries.
+- **Retries & persistence**: transient errors (`408`, `429`, `5xx`, network/timeout) retry up to 3 attempts in-run (with `1s`, `2s` backoff) using the exact same `event_id` and `detected_at`. Non-transient errors (`3xx`, other `4xx`, missing/invalid config) do not retry in-run. Unsent events persist in `state/grok_webhook.json` (committed by `.github/workflows/poll.yml`) and retry across up to 6 runs (~1 hour) before expiring.
+- **Telegram warnings**: persistent webhook failures (2 consecutive failed runs for transient errors, or run 1 for non-transient errors) send **one** direct Telegram warning per outage via the existing `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` monitor. A successful delivery resets the latch. Secrets and the webhook URL are never written to logs, state files, or Telegram messages.
+
+### Activation & rollback
+
+Automatic delivery ships **disabled by default** (`config.gh.json` sets `"grok_webhook.enabled": false`, and `.github/workflows/poll.yml` reads repository variable `GROK_WEBHOOK_ENABLED`).
+
+- **Activate (no code change)**:
+  1. Confirm `GROK_WEBHOOK_URL` and `GROK_WEBHOOK_KEY` exist in **Settings -> Secrets and variables -> Actions -> Secrets**.
+  2. Set repository variable `GROK_WEBHOOK_ENABLED` to `true` in **Settings -> Secrets and variables -> Actions -> Variables** (or `gh variable set GROK_WEBHOOK_ENABLED --body true -R samuelpalacioss/ticket-buzz`).
+- **Roll back immediately (no code change)**:
+  - Set `GROK_WEBHOOK_ENABLED` to `false` or delete the variable (`gh variable delete GROK_WEBHOOK_ENABLED -R samuelpalacioss/ticket-buzz`). All automatic webhook POSTs stop on the very next run while ntfy alerts, Telegram failure monitoring, the hourly Grok heartbeat, and `.github/workflows/grok-webhook-test.yml` continue unchanged.

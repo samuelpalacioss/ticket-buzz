@@ -35,6 +35,13 @@ jobs:
       # publish fails. Unset (or only one set) keeps the previous silent run.
       TICKET_BUZZ_TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TICKET_BUZZ_TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      # Phase 1 automatic Grok webhook delivery. Disabled by default until the
+      # repository variable GROK_WEBHOOK_ENABLED is explicitly set to true.
+      # Roll back at any time by setting GROK_WEBHOOK_ENABLED to false or
+      # deleting the variable.
+      TICKET_BUZZ_GROK_WEBHOOK_ENABLED: ${{ vars.GROK_WEBHOOK_ENABLED }}
+      GROK_WEBHOOK_URL: ${{ secrets.GROK_WEBHOOK_URL }}
+      GROK_WEBHOOK_KEY: ${{ secrets.GROK_WEBHOOK_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -56,7 +63,7 @@ jobs:
       - name: Commit seen state
         if: always()
         run: |
-          for file in state/seen.json state/health.json; do
+          for file in state/seen.json state/health.json state/grok_webhook.json; do
             if [ -f "$file" ]; then
               git add "$file"
             fi

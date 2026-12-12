@@ -1,0 +1,10 @@
+name = "ticket-buzz-grok-relay"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+# No cron: this Worker only answers the Grok routine's fetch.
+preview_urls = false
+
+# Keep Worker logs so a failing Telegram send is visible in the dashboard.
+[observability]
+enabled = true

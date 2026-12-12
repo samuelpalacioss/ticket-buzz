@@ -154,7 +154,7 @@ strength:
 | Source | Watcher | Path to your wrist |
 | --- | --- | --- |
 | `rawayana.com` (incl. reveal timers in the page code), the Seated tour API, `dondeeselafter.com/rawayana-tour`, Ticketmundo landing links on the homepage **and** the conciertos tab (+ a `hash` fallback there), `58-nation.com` | This poller, every 10 minutes via the Cloudflare dispatcher | ntfy push -> Air Relay "ntfy app" rule |
-| X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok (the socials no cloud runner can reach logged in) | Grok message -> Grok app push -> Air Relay "Grok app" keyword rule |
+| X `@Rawayana`, Instagram `@rawayana`, Instagram `@58nation` | Grok (the socials no cloud runner can reach logged in) | Grok alert -> Cloudflare grok-relay Worker -> Telegram bot -> Air Relay "Telegram" keyword rule (Android Grok push never arrives; see `cloudflare/grok-relay/README.md`) |
 
 The two watchers overlap on purpose: Grok also reads `58-nation.com` and Ticketmundo, because an
 announcement is judged from posts, not from page bytes. Dedupe is per watcher, so an
@@ -259,6 +259,8 @@ The routine, hourly at :01 from 07:01 to 23:01 Caracas time:
 > as NOT OFFICIAL and do not present it as the buy link. Never buy, log in, join a queue or
 > contact anyone.
 
+**Wrist delivery (Android):** Grok's Android push does not arrive on this phone — messages only sync when the app is opened — so the routine must also fetch the Cloudflare relay in `cloudflare/grok-relay/README.md`, which forwards the alert to Telegram (bot token in Cloudflare secrets, never in Grok's prompt). Grok fetching an arbitrary URL, including percent-encoded dynamic text, was verified on 2026-12-11. With the relay, the `TICKETS` keyword rule lives on the **Telegram app** in Air Relay instead of the Grok app.
+
 Why that order:
 
 - **58 Nation first.** They are the official Venezuelan producer, so their announcement is the
@@ -271,7 +273,7 @@ Why that order:
 **Overlap is deliberate, so expect the occasional double alert.** Grok also watches
 `58-nation.com` and Ticketmundo, which this poller already watches, and dedupe is per-watcher.
 On announcement day, one buzz from each path is normal. Keep them distinguishable in Air Relay:
-keyword `TICKETS` on the **Grok app**, and the plain **ntfy app** rule for this poller.
+keyword `TICKETS` on the **Telegram app** (via the grok-relay Worker), and the plain **ntfy app** rule for this poller.
 
 **`TICKETS` as the first word is the wrist contract.** Air Relay fires the Grok rule only on
 that keyword, so every other Grok message stays silent on your wrist by construction. And the

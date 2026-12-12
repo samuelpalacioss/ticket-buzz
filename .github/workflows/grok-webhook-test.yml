@@ -1,0 +1,139 @@
+name: grok-webhook-test
+
+# Manual proof, before any automation: does Grok's webhook accept our events,
+# and how fast does it answer? Automatic per-change delivery stays OFF until
+# Grok confirms receipt and timing (see .github/grok-webhook-test.md).
+#
+# Deliberately minimal: workflow_dispatch with no inputs, so nothing but a human
+# can start it. One job, one step, one POST. No checkout and no `uses:`, so the
+# run cannot read or change the repository, `permissions: {}` grants it nothing,
+# and there is no retry loop that could turn into a second event.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    # Bounds the whole job the same way GROK_WEBHOOK_TIMEOUT_SECONDS bounds the
+    # request: a stalled endpoint fails the run instead of hanging.
+    timeout-minutes: 5
+    steps:
+      - name: Send one test event
+        env:
+          # The URL is treated as a secret too (its query string can carry a
+          # token), so neither value is ever echoed: output is limited to the
+          # event id, the status code and UTC timestamps.
+          GROK_WEBHOOK_URL: ${{ secrets.GROK_WEBHOOK_URL }}
+          GROK_WEBHOOK_KEY: ${{ secrets.GROK_WEBHOOK_KEY }}
+          # Rejects anything outside 1..30 seconds, so the bound cannot be
+          # widened by configuration.
+          GROK_WEBHOOK_TIMEOUT_SECONDS: "15"
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timezone
+
+          url = (os.environ.get("GROK_WEBHOOK_URL") or "").strip()
+          key = (os.environ.get("GROK_WEBHOOK_KEY") or "").strip()
+          run_id = (os.environ.get("GITHUB_RUN_ID") or "").strip()
+          raw_timeout = (os.environ.get("GROK_WEBHOOK_TIMEOUT_SECONDS") or "15").strip()
+
+          if not url.startswith("https://"):
+              sys.exit("GROK_WEBHOOK_URL must be an https:// URL")
+          if not key:
+              sys.exit("GROK_WEBHOOK_KEY is not set")
+          if not run_id:
+              sys.exit("GITHUB_RUN_ID is not set")
+          try:
+              timeout_seconds = float(raw_timeout)
+          except ValueError:
+              sys.exit("GROK_WEBHOOK_TIMEOUT_SECONDS must be a number of seconds")
+          if not 1 <= timeout_seconds <= 30:
+              sys.exit("GROK_WEBHOOK_TIMEOUT_SECONDS must be between 1 and 30 seconds")
+
+
+          def utc_now():
+              return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+          # One id per change, reused on retries: github.run_id stays the same when
+          # a run is re-run, and only a new run produces a new id.
+          event_id = "github-run-" + run_id
+          sent_at = utc_now()
+          payload = json.dumps(
+              {"type": "test", "event_id": event_id, "timestamp": sent_at}
+          ).encode("utf-8")
+
+          request = urllib.request.Request(
+              url,
+              data=payload,
+              method="POST",
+              headers={
+                  "Content-Type": "application/json",
+                  "Authorization": "Bearer " + key,
+                  "User-Agent": "ticket-buzz-grok-webhook-test",
+              },
+          )
+
+
+          class NoRedirects(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+
+          status = None
+          error = ""
+          try:
+              with urllib.request.build_opener(NoRedirects).open(
+                  request, timeout=timeout_seconds
+              ) as response:
+                  status = response.status
+          except urllib.error.HTTPError as exc:
+              # A redirect lands here too: it is reported, never followed.
+              status = exc.code
+          except (urllib.error.URLError, OSError, ValueError) as exc:
+              # Only the exception type is reported; urllib messages can carry the URL.
+              error = type(exc).__name__
+              reason = getattr(exc, "reason", None)
+              if reason is not None:
+                  error += ": " + type(reason).__name__
+
+          accepted = status is not None and 200 <= status < 300
+          received_at = utc_now()
+          shown_status = "none" if status is None else str(status)
+
+          report = [
+              "event_id=" + event_id,
+              "http_status=" + shown_status,
+              "sent_at=" + sent_at,
+              "received_at=" + received_at,
+              "accepted=" + ("true" if accepted else "false"),
+          ]
+          if error:
+              report.append("error=" + error)
+          print("\n".join(report))
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write("### Grok webhook test\n")
+                  summary.write("- event_id: `" + event_id + "`\n")
+                  summary.write("- http_status: `" + shown_status + "`\n")
+                  summary.write("- sent_at (UTC): `" + sent_at + "`\n")
+                  summary.write("- received_at (UTC): `" + received_at + "`\n")
+                  summary.write("- accepted: `" + ("true" if accepted else "false") + "`\n")
+
+          if status is None:
+              sys.exit("webhook request failed: " + error)
+          if not accepted:
+              sys.exit("webhook rejected the event with HTTP " + str(status))
+          print("webhook accepted the test event")
+          PY

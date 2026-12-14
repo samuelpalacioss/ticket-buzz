@@ -4,8 +4,8 @@
   },
   "sources": {
     "ticketmundo home landings": {
-      "alerted": false,
-      "consecutive": 2
+      "alerted": true,
+      "consecutive": 3
     }
   }
 }

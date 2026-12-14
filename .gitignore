@@ -7,3 +7,4 @@ state/run.log
 
 # Wrangler local cache (contains account metadata from `wrangler login`).
 .wrangler/
+.env.local

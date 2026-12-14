@@ -2,10 +2,5 @@
   "publish": {
     "alerted": false
   },
-  "sources": {
-    "ticketmundo home landings": {
-      "alerted": true,
-      "consecutive": 3
-    }
-  }
+  "sources": {}
 }

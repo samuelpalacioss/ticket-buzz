@@ -1,0 +1,14 @@
+{
+  "alerted": false,
+  "delivered": {
+    "ticket-buzz-30a3c0c599edba064e83d05adebcc303ca970445": "2026-12-14T22:10:28Z",
+    "ticket-buzz-a05bbf137f902162f7af54294d4af2e927167333": "2026-12-14T22:10:29Z",
+    "ticket-buzz-a4de7e3f4cd3c492b122a2c3093af7c31c54fa73": "2026-12-14T22:10:29Z",
+    "ticket-buzz-b53253fd7d589d357e682fd7822adb494630ceeb": "2026-12-14T22:10:28Z",
+    "ticket-buzz-b6c414cfd19c7d9e2e11c055436a063e82e81c8e": "2026-12-14T22:10:28Z",
+    "ticket-buzz-c27190822a39fcdfeda5c64e244e7b05c067f876": "2026-12-14T22:10:29Z",
+    "ticket-buzz-ea9fe95680661c9ac38a41389607463da13f84b0": "2026-12-14T22:10:28Z"
+  },
+  "expired": {},
+  "pending": []
+}

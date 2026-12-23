@@ -2,10 +2,5 @@
   "publish": {
     "alerted": false
   },
-  "sources": {
-    "rawayana.com": {
-      "alerted": false,
-      "consecutive": 1
-    }
-  }
+  "sources": {}
 }

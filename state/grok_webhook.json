@@ -12,8 +12,8 @@
   "expired": {},
   "pending": [
     {
-      "attempts": 3,
-      "last_attempt_at": "2026-12-23T18:00:19Z",
+      "attempts": 4,
+      "last_attempt_at": "2026-12-23T18:10:17Z",
       "last_error": "HTTP 401",
       "last_status": "401",
       "payload": {
@@ -24,7 +24,7 @@
         "type": "ticket_change",
         "url": "https://58-nation.com"
       },
-      "runs_failed": 3
+      "runs_failed": 4
     }
   ]
 }

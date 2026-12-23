@@ -10,53 +10,10 @@
     "ticket-buzz-ea9fe95680661c9ac38a41389607463da13f84b0": "2026-12-14T22:10:28Z"
   },
   "expired": {
-    "ticket-buzz-1580be7079e1ab940d468ee95022d69c1a412c24": "2026-12-23T18:30:31Z"
+    "ticket-buzz-1580be7079e1ab940d468ee95022d69c1a412c24": "2026-12-23T18:30:31Z",
+    "ticket-buzz-25ad8de754363dc86c3ce2e46f98796e9f6c99c2": "2026-12-23T19:20:16Z",
+    "ticket-buzz-41e52012cf3cd22e4e738cf274d9455ec26fef7d": "2026-12-23T19:20:16Z",
+    "ticket-buzz-fa651304be71f3662a2fe7aab79396c97c9a7a18": "2026-12-23T19:20:16Z"
   },
-  "pending": [
-    {
-      "attempts": 5,
-      "last_attempt_at": "2026-12-23T19:10:16Z",
-      "last_error": "HTTP 401",
-      "last_status": "401",
-      "payload": {
-        "detected_at": "2026-12-23T18:30:31Z",
-        "event_id": "ticket-buzz-41e52012cf3cd22e4e738cf274d9455ec26fef7d",
-        "note": "New relevant Rawayana ticket change detected by ticket-buzz on configured source '58-nation.com'. Verify directly on the official URL.",
-        "source": "58-nation.com",
-        "type": "ticket_change",
-        "url": "https://58-nation.com"
-      },
-      "runs_failed": 5
-    },
-    {
-      "attempts": 5,
-      "last_attempt_at": "2026-12-23T19:10:16Z",
-      "last_error": "HTTP 401",
-      "last_status": "401",
-      "payload": {
-        "detected_at": "2026-12-23T18:30:31Z",
-        "event_id": "ticket-buzz-25ad8de754363dc86c3ce2e46f98796e9f6c99c2",
-        "note": "New relevant Rawayana ticket change detected by ticket-buzz on configured source '58-nation.com'. Verify directly on the official URL.",
-        "source": "58-nation.com",
-        "type": "ticket_change",
-        "url": "https://58-nation.com"
-      },
-      "runs_failed": 5
-    },
-    {
-      "attempts": 5,
-      "last_attempt_at": "2026-12-23T19:10:16Z",
-      "last_error": "HTTP 401",
-      "last_status": "401",
-      "payload": {
-        "detected_at": "2026-12-23T18:30:31Z",
-        "event_id": "ticket-buzz-fa651304be71f3662a2fe7aab79396c97c9a7a18",
-        "note": "New relevant Rawayana ticket change detected by ticket-buzz on configured source '58-nation.com'. Verify directly on the official URL.",
-        "source": "58-nation.com",
-        "type": "ticket_change",
-        "url": "https://58-nation.com"
-      },
-      "runs_failed": 5
-    }
-  ]
+  "pending": []
 }

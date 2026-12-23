@@ -1,5 +1,5 @@
 {
-  "alerted": false,
+  "alerted": true,
   "delivered": {
     "ticket-buzz-30a3c0c599edba064e83d05adebcc303ca970445": "2026-12-14T22:10:28Z",
     "ticket-buzz-a05bbf137f902162f7af54294d4af2e927167333": "2026-12-14T22:10:29Z",
@@ -10,5 +10,21 @@
     "ticket-buzz-ea9fe95680661c9ac38a41389607463da13f84b0": "2026-12-14T22:10:28Z"
   },
   "expired": {},
-  "pending": []
+  "pending": [
+    {
+      "attempts": 1,
+      "last_attempt_at": "2026-12-23T17:40:18Z",
+      "last_error": "HTTP 401",
+      "last_status": "401",
+      "payload": {
+        "detected_at": "2026-12-23T17:40:18Z",
+        "event_id": "ticket-buzz-1580be7079e1ab940d468ee95022d69c1a412c24",
+        "note": "New relevant Rawayana ticket change detected by ticket-buzz on configured source '58-nation.com'. Verify directly on the official URL.",
+        "source": "58-nation.com",
+        "type": "ticket_change",
+        "url": "https://58-nation.com"
+      },
+      "runs_failed": 1
+    }
+  ]
 }

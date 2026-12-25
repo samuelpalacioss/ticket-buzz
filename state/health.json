@@ -2,10 +2,5 @@
   "publish": {
     "alerted": false
   },
-  "sources": {
-    "ticketmundo conciertos landings": {
-      "alerted": false,
-      "consecutive": 1
-    }
-  }
+  "sources": {}
 }
